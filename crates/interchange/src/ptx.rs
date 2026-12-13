@@ -703,6 +703,10 @@ pub struct PtxReport {
     /// Constant session tempo when the file's tempo block stores one and its rate matches
     /// the dominant session rate; `None` for generations without the block.
     pub tempo: Option<f64>,
+    /// Insert-slot plugins preserved on the plan tracks as bypassed representations (name,
+    /// manufacturer, preset, numeric parameters); zero when the skeleton scan placed the structure
+    /// (it has no per-track insert data) .
+    pub inserts_preserved: usize,
     /// `<PluginName>` preset records detected in the file (instances, not distinct names).
     pub plugin_presets: usize,
     /// Distinct plugin names among the detected presets (deduplicated, capped); metadata only —
@@ -826,18 +830,32 @@ pub fn read_ptx(data: &[u8], opts: &PtxOptions, resolver: &mut dyn PtxMediaResol
     // for the generations the vendored reader cannot decode, and for files whose placement
     // blocks placed nothing.
     let skeleton = assemble_structure(&decoded, &sources, dominant);
-    let (import_tracks, struct_warns, clip_total, clip_imported, clips_skipped, track_total) =
+    let (import_tracks, struct_warns, clip_total, clip_imported, clips_skipped, track_total, timeline) =
         match crate::ptx_kit::map_structure(data, &sources, dominant) {
-            Some(kit) if kit.clip_imported > 0 => (kit.import_tracks, kit.warnings, kit.clip_total, kit.clip_imported, kit.counts, kit.tracks_total),
-            _ => (skeleton.1, skeleton.2, skeleton.3, skeleton.4, skeleton.5, skeleton.0.len()),
+            // The skeleton scan finds no tempo/marker records, so a skeleton-placed plan carries
+            // no timeline data.
+            Some(kit) if kit.clip_imported > 0 => (
+                kit.import_tracks,
+                kit.warnings,
+                kit.clip_total,
+                kit.clip_imported,
+                kit.counts,
+                kit.tracks_total,
+                (kit.tempo_changes, kit.meter_changes, kit.markers, kit.key_signatures),
+            ),
+            _ => (skeleton.1, skeleton.2, skeleton.3, skeleton.4, skeleton.5, skeleton.0.len(), (Vec::new(), Vec::new(), Vec::new(), Vec::new())),
         };
+    let (tempo_changes, meter_changes, markers, key_signatures) = timeline;
     let (plugin_presets, plugin_names, plugin_state_chunks) = plugin_metadata(&decoded);
+    let inserts_preserved = import_tracks.iter().map(|t| t.inserts.len()).sum();
 
     let mut warnings = struct_warns;
     warnings.extend(invalid_warns);
     warnings.extend(missing_warns);
     warnings.extend(mixed_warns);
-    if plugin_presets > 0 || plugin_state_chunks > 0 {
+    // When the placement-block reader preserved the inserts, its own warning describes them; the
+    // byte-scan preset count below would only contradict it.
+    if inserts_preserved == 0 && (plugin_presets > 0 || plugin_state_chunks > 0) {
         let names = if plugin_names.is_empty() { String::from("names not recoverable") } else { plugin_names.join(", ") };
         warnings.push(format!(
             "Plugin state detected: {} preset record(s) and {} binary state chunk(s); plugin name(s): {names}. Preset parameters were not imported: another product's plugin instances cannot be recreated here, so only this metadata is preserved and reported.",
@@ -847,6 +865,7 @@ pub fn read_ptx(data: &[u8], opts: &PtxOptions, resolver: &mut dyn PtxMediaResol
 
     let media_kept = sources.len();
     Ok(PtxReport {
+        inserts_preserved,
         plugin_presets,
         plugin_names,
         plugin_state_chunks,
@@ -862,6 +881,10 @@ pub fn read_ptx(data: &[u8], opts: &PtxOptions, resolver: &mut dyn PtxMediaResol
             // The source DAW stacks clips on a track and sums the overlap in playback; the
             // decoder keeps that stacking instead of flattening it away.
             allow_overlapping_clips: true,
+            tempo_changes,
+            meter_changes,
+            markers,
+            key_signatures,
         },
         version,
         media_total: names.len(),
@@ -897,9 +920,12 @@ pub struct SkipCounts {
     pub muted: usize,
     /// Fade shapes attached to playlist entries: shape records, not audio.
     pub fade: usize,
-    /// Placements that carry only a tick position; converting ticks to samples needs a tempo map
-    /// the plan does not carry yet.
+    /// Placements that carry only a tick position and the session stores no tempo map to convert
+    /// them with.
     pub tick_position: usize,
+    /// Placements that carry only a tick position which the session's own tempo change map
+    /// converted to samples and placed.
+    pub tick_converted: usize,
     /// Group references that name a clip group instead of a single region.
     pub group: usize,
     /// Clips of a track's alternate playlists; only the active playlist is placed.
@@ -1014,12 +1040,12 @@ fn assemble_structure(decoded: &[u8], sources: &[Media], hz: u32) -> (Vec<TrackR
         match channels {
             Some(ch) => {
                 clips_imported += placed.len();
-                import_tracks.push(ImportTrack { name: tr.name.clone(), channels: ch, clips: placed });
+                import_tracks.push(ImportTrack { name: tr.name.clone(), channels: ch, clips: placed, inserts: Vec::new() });
             }
             None if tr.kind == 0 => {
                 // The name survives even with no importable media; the layout is an assumption.
                 empty_audio += 1;
-                import_tracks.push(ImportTrack { name: tr.name.clone(), channels: 2, clips: Vec::new() });
+                import_tracks.push(ImportTrack { name: tr.name.clone(), channels: 2, clips: Vec::new(), inserts: Vec::new() });
             }
             None => excluded_aux += 1,
         }

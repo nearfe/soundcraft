@@ -941,7 +941,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
                 1
             }
         };
-        plan_tracks.push(ImportTrack { name, channels, clips });
+        plan_tracks.push(ImportTrack { name, channels, clips, inserts: Vec::new() });
     }
     for m in &b.missing {
         b.warnings.push(format!("Missing media: {}; locator={}; {} edit(s) skipped", m.path, m.url, m.edits));
@@ -969,6 +969,10 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
         tracks: plan_tracks,
         warnings: b.warnings,
         allow_overlapping_clips: false,
+        tempo_changes: Vec::new(),
+        meter_changes: Vec::new(),
+        markers: Vec::new(),
+        key_signatures: Vec::new(),
     })
 }
 

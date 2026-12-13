@@ -7,9 +7,9 @@ pub mod ptx;
 mod ptx_kit;
 
 use serde::{Deserialize, Serialize};
-use soundcraft_model::{ChannelFormat, Clip, ClipId, Session, Source, SourceId, Track, TrackId, TrackKind};
-use soundcraft_time::{FrameRate, MAX_POSITION, SampleRate};
-use std::collections::HashMap;
+use soundcraft_model::{ChannelFormat, Clip, ClipId, MarkerId, MarkerKind, MemoryLocation, Session, Source, SourceId, Track, TrackId, TrackKind};
+use soundcraft_time::{FrameRate, MAX_POSITION, SampleRate, TempoMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, thiserror::Error)]
 #[error("interchange: {0}")]
@@ -52,6 +52,58 @@ pub struct Plan {
     /// default stays the strict edit-list contract every other reader upholds.
     #[serde(default)]
     pub allow_overlapping_clips: bool,
+    /// Tempo changes at tick positions (960 ticks per quarter note), applied in tick order.
+    #[serde(default)]
+    pub tempo_changes: Vec<TempoChange>,
+    /// Meter (time signature) changes at tick positions.
+    #[serde(default)]
+    pub meter_changes: Vec<MeterChange>,
+    /// Memory locations (markers and stored selections) of the source session.
+    #[serde(default)]
+    pub markers: Vec<ImportMarker>,
+    /// Key signatures at tick positions; the builder converts ticks with the tempo map above.
+    #[serde(default)]
+    pub key_signatures: Vec<ImportKey>,
+}
+/// One tempo change of a source session: a bpm at a tick position.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TempoChange {
+    pub tick: u64,
+    pub bpm: f64,
+}
+/// One meter (time signature) change of a source session.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeterChange {
+    pub tick: u64,
+    pub numerator: u32,
+    pub denominator: u32,
+}
+/// One memory location (marker or stored selection) of a source session.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportMarker {
+    /// The user-visible number the source session recorded.
+    pub number: u32,
+    pub name: String,
+    /// How the source session classified it: "marker", "selection" or "none"; anything else lands
+    /// as a plain marker.
+    pub kind: String,
+    /// The unit `start` and `end` are stored in: "ticks" or "samples".
+    pub unit: String,
+    pub start: u64,
+    pub end: u64,
+    /// The comment the source session recorded, when it recorded one.
+    #[serde(default)]
+    pub comments: String,
+}
+/// One key signature of a source session, at a tick position.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportKey {
+    pub tick: u64,
+    pub key: String,
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -75,6 +127,41 @@ pub struct ImportTrack {
     pub name: String,
     pub channels: u16,
     pub clips: Vec<ImportClip>,
+    /// The insert-slot plugins the source session stored on this track, in slot order.
+    #[serde(default)]
+    pub inserts: Vec<ImportInsert>,
+}
+/// One insert-slot plugin of a source session. It rides into the session as a bypassed
+/// representation: `plugin` keeps the name the source session recorded (the session UI shows it
+/// dimmed while no matching plugin is installed), and the decoded numeric parameters stay on the
+/// insert for a future conversion. Another product's plugin audio state cannot be recreated
+/// here, so an imported insert never runs on its own.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportInsert {
+    /// Slot index (0 = A). A slot beyond the session's insert capacity is reported, not placed.
+    pub slot: u16,
+    /// The plugin name the source session recorded for this slot.
+    pub plugin: String,
+    /// The manufacturer code the source session recorded, when it recorded one.
+    #[serde(default)]
+    pub vendor: String,
+    /// The preset/state name the source session recorded, when it recorded one.
+    #[serde(default)]
+    pub preset: String,
+    /// How the source session's plugin table classified the plugin ("effect", "instrument"),
+    /// when it classified it.
+    #[serde(default)]
+    pub kind: String,
+    /// The stored active bit, preserved for the report; the imported insert is always bypassed.
+    #[serde(default)]
+    pub stored_active: Option<bool>,
+    /// The stored bypass bit, preserved for the report; the imported insert is always bypassed.
+    #[serde(default)]
+    pub stored_bypass: Option<bool>,
+    /// The decoded numeric parameters, preserved for a future conversion; never applied here.
+    #[serde(default)]
+    pub params: BTreeMap<String, f32>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -136,6 +223,9 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
     if plan.sources.len() > 100_000 || plan.tracks.len() > 100_000 || plan.tracks.iter().map(|t| t.clips.len()).sum::<usize>() > 100_000 {
         return Err(invalid("too many sources/tracks/clips"));
     }
+    if plan.tempo_changes.len() + plan.meter_changes.len() + plan.markers.len() + plan.key_signatures.len() > 100_000 {
+        return Err(invalid("too many timeline records"));
+    }
     name(&plan.name)?;
     let sr = SampleRate::new(plan.sample_rate).map_err(|e| ImportError(e.to_string()))?;
     let mut s = Session::new(&plan.name, sr);
@@ -143,6 +233,57 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
     if let Some(tc) = &plan.frame_rate {
         s.frame_rate = frame_rate(tc)?;
     }
+    let mut timeline_warns: Vec<String> = Vec::new();
+    for ev in &plan.tempo_changes {
+        let tick = i64::try_from(ev.tick).unwrap_or(i64::MAX);
+        if let Err(e) = s.tempo.set_tempo(tick, ev.bpm) {
+            timeline_warns.push(format!("the tempo change at tick {} was not applied: {e}", ev.tick));
+        }
+    }
+    for ev in &plan.meter_changes {
+        let tick = i64::try_from(ev.tick).unwrap_or(i64::MAX);
+        if let Err(e) = s.tempo.set_meter(tick, ev.numerator, ev.denominator) {
+            timeline_warns.push(format!("the meter change at tick {} was not applied: {e}", ev.tick));
+        }
+    }
+    fn tick_samples(map: &TempoMap, sr: SampleRate, tick: u64) -> i64 {
+        map.tick_to_samples(i64::try_from(tick).unwrap_or(i64::MAX), sr)
+    }
+    let mut seen_numbers: HashSet<u32> = HashSet::new();
+    let mut placed_markers: Vec<MemoryLocation> = Vec::new();
+    for m in &plan.markers {
+        if !seen_numbers.insert(m.number) {
+            timeline_warns.push(format!("marker {} \"{}\" repeats a marker number and was not imported", m.number, m.name));
+            continue;
+        }
+        // Sample values are capped at MAX_POSITION, so the cast back to i64 cannot overflow.
+        let pos = |v: u64| if m.unit == "ticks" { tick_samples(&s.tempo, sr, v) } else { v.min(MAX_POSITION as u64) as i64 };
+        placed_markers.push(MemoryLocation {
+            id: MarkerId(0),
+            number: m.number,
+            name: m.name.clone(),
+            kind: match m.kind.as_str() {
+                "selection" => MarkerKind::Selection,
+                "none" => MarkerKind::None,
+                _ => MarkerKind::Marker,
+            },
+            start: pos(m.start),
+            end: pos(m.end),
+            comments: m.comments.clone(),
+            color: None,
+            ruler: 1,
+            track: None,
+        });
+    }
+    let mut placed_keys: Vec<(i64, String)> = Vec::new();
+    for k in &plan.key_signatures {
+        placed_keys.push((tick_samples(&s.tempo, sr, k.tick), k.key.clone()));
+    }
+    for mut m in placed_markers {
+        m.id = MarkerId(s.alloc());
+        s.markers.push(m);
+    }
+    s.key_signatures.extend(placed_keys);
     let mut ids = HashMap::new();
     for m in &plan.sources {
         name(&m.name)?;
@@ -170,11 +311,39 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
         });
     }
     let mut report = Report { warnings: plan.warnings.clone(), handles: Vec::new() };
+    report.warnings.extend(timeline_warns);
     for t in &plan.tracks {
         name(&t.name)?;
         let track_id = TrackId(s.alloc());
         // Construct directly: add_track intentionally renames duplicates, interchange must not.
         let mut track = Track::new(track_id, &t.name, TrackKind::Audio, layout(t.channels)?, s.next_track_color());
+        for ins in &t.inserts {
+            let slot = usize::from(ins.slot);
+            if slot >= soundcraft_model::INSERT_SLOTS {
+                report.warnings.push(format!(
+                    "insert \"{}\" on {} sits in slot {} beyond the session's {} insert slots; the name is reported, not placed",
+                    ins.plugin,
+                    t.name,
+                    ins.slot,
+                    soundcraft_model::INSERT_SLOTS
+                ));
+                continue;
+            }
+            if track.mixer.inserts[slot].is_some() {
+                report.warnings.push(format!("two inserts claim slot {} of {}; the first kept, the second reported only", ins.slot, t.name));
+                continue;
+            }
+            let mut model = soundcraft_model::Insert::new(ins.plugin.clone());
+            model.params = ins.params.clone();
+            if !ins.preset.is_empty() {
+                model.preset = ins.preset.clone();
+            }
+            // The source plugin's audio state cannot be converted here, so the representation
+            // never runs: bypassed and inactive until someone replaces it with a real plugin.
+            model.bypass = true;
+            model.active = false;
+            track.mixer.inserts[slot] = Some(model);
+        }
         let mut previous_end = 0;
         for c in &t.clips {
             name(&c.name)?;
@@ -217,6 +386,10 @@ mod tests {
             frame_rate: Some(TimecodeRate { rate: Rational(25, 1), drop: false }),
             warnings: vec![],
             allow_overlapping_clips: false,
+            tempo_changes: Vec::new(),
+            meter_changes: Vec::new(),
+            markers: Vec::new(),
+            key_signatures: Vec::new(),
             sources: vec![Media { key: "s".into(), name: "src".into(), path: "a.wav".into(), channels: 1, frames: 480000, sample_rate: 48000 }],
             tracks: vec![ImportTrack {
                 name: "DX".into(),
@@ -228,6 +401,7 @@ mod tests {
                     end: Rational(3, 1),
                     offset: Rational(2, 1),
                 }],
+                inserts: Vec::new(),
             }],
         }
     }
@@ -312,11 +486,98 @@ mod tests {
         assert!(build_session(p).is_err());
     }
     #[test]
+    fn stored_inserts_land_bypassed_on_their_slots_and_overflow_is_reported() {
+        let mut p = plan();
+        let mut params = BTreeMap::new();
+        params.insert("gain_db".to_string(), 3.5f32);
+        p.tracks[0].inserts = vec![
+            ImportInsert {
+                slot: 2,
+                plugin: "DVerb".into(),
+                vendor: "com.example maker".into(),
+                preset: "Vocal Plate".into(),
+                kind: "effect".into(),
+                stored_active: Some(true),
+                stored_bypass: Some(false),
+                params,
+            },
+            ImportInsert {
+                slot: 11,
+                plugin: "ExtendedSlot".into(),
+                vendor: String::new(),
+                preset: String::new(),
+                kind: String::new(),
+                stored_active: None,
+                stored_bypass: None,
+                params: BTreeMap::new(),
+            },
+        ];
+        let imported = build_session(p).unwrap();
+        let track = &imported.session.tracks[0];
+        assert!(track.mixer.inserts[0].is_none() && track.mixer.inserts[1].is_none(), "earlier slots stay empty");
+        let ins = track.mixer.inserts[2].as_ref();
+        assert!(ins.is_some(), "slot C keeps the stored insert");
+        let ins = ins.unwrap();
+        assert_eq!(ins.plugin, "DVerb");
+        assert_eq!(ins.preset, "Vocal Plate");
+        assert_eq!(ins.params.get("gain_db"), Some(&3.5));
+        assert!(ins.bypass && !ins.active, "a stored active bit never makes an unconvertible insert run");
+        assert!(imported.report.warnings.iter().any(|w| w.contains("ExtendedSlot")), "a slot beyond capacity is reported");
+    }
+    #[test]
+    fn timeline_records_land_on_the_session() {
+        let mut p = plan();
+        p.tempo_changes = vec![TempoChange { tick: 0, bpm: 120.0 }, TempoChange { tick: 3840, bpm: 90.0 }];
+        p.meter_changes = vec![MeterChange { tick: 3840, numerator: 6, denominator: 8 }];
+        p.markers = vec![
+            ImportMarker {
+                number: 1,
+                name: "Intro".into(),
+                kind: "marker".into(),
+                unit: "ticks".into(),
+                start: 0,
+                end: 3840,
+                comments: String::new(),
+            },
+            ImportMarker {
+                number: 2,
+                name: "Chorus".into(),
+                kind: "selection".into(),
+                unit: "samples".into(),
+                start: 48000,
+                end: 96000,
+                comments: "vocal".into(),
+            },
+            ImportMarker { number: 2, name: "Dupe".into(), kind: "marker".into(), unit: "ticks".into(), start: 0, end: 0, comments: String::new() },
+        ];
+        p.key_signatures = vec![ImportKey { tick: 3840, key: "F# minor".into() }];
+        let imported = build_session(p).unwrap();
+        let s = &imported.session;
+        assert!(s.tempo.tempos().iter().any(|t| t.tick == 3840 && (t.bpm - 90.0).abs() < 1e-9), "the tempo change reaches the map");
+        assert!(s.tempo.meters().iter().any(|m| m.numerator == 6 && m.denominator == 8), "the meter change reaches the map");
+        // 3840 ticks at 120 BPM and 48 kHz is exactly two seconds.
+        assert_eq!(s.markers.len(), 2, "the repeated marker number is dropped");
+        assert!(imported.report.warnings.iter().any(|w| w.contains("Dupe")), "the dropped marker is reported");
+        let intro = s.markers.iter().find(|m| m.name == "Intro").unwrap();
+        assert_eq!((intro.start, intro.end), (0, 96000), "tick markers convert through the tempo map");
+        let chorus = s.markers.iter().find(|m| m.name == "Chorus").unwrap();
+        assert_eq!((chorus.start, chorus.end, chorus.kind, chorus.comments.as_str()), (48000, 96000, MarkerKind::Selection, "vocal"));
+        assert!(s.key_signatures.iter().any(|(pos, key)| *pos == 96000 && key == "F# minor"), "the key signature converts to a sample position");
+    }
+    #[test]
+    fn out_of_range_tempo_changes_are_reported_not_applied() {
+        let mut p = plan();
+        p.tempo_changes = vec![TempoChange { tick: 0, bpm: 5000.0 }];
+        let imported = build_session(p).unwrap();
+        assert!(imported.report.warnings.iter().any(|w| w.contains("was not applied")), "an invalid tempo change warns");
+        assert_eq!(imported.session.tempo.tempo_at_tick(0), 120.0, "the default tempo stays");
+    }
+    #[test]
     fn stereo_names_and_order_are_preserved() {
         let mut p = plan();
         p.sources[0].channels = 2;
         p.tracks[0].channels = 2;
-        p.tracks.push(ImportTrack { name: "DX".into(), channels: 1, clips: vec![] });
+        p.tracks.push(ImportTrack { name: "DX".into(), channels: 1, clips: vec![], inserts: vec![] });
         let s = build_session(p).unwrap().session;
         assert_eq!(s.tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), vec!["DX", "DX"]);
         assert_eq!(s.tracks[0].channels(), 2);

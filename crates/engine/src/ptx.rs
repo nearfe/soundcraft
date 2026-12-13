@@ -44,6 +44,9 @@ fn analyze(path: &str, media_dir: Option<&str>) -> Result<Value> {
         "media_total": report.media_total, "media_kept": report.media_kept,
         "tracks": report.track_total, "clips": report.clip_total, "clips_placed": report.clip_imported,
         "plan_tracks": report.plan.tracks.len(), "plan_clips": report.plan.tracks.iter().map(|t| t.clips.len()).sum::<usize>(),
+        "inserts_preserved": report.inserts_preserved,
+        "tempo_changes": report.plan.tempo_changes.len(), "meter_changes": report.plan.meter_changes.len(),
+        "markers": report.plan.markers.len(), "key_signatures": report.plan.key_signatures.len(),
         "plugin_presets": report.plugin_presets, "plugin_names": report.plugin_names, "plugin_state_chunks": report.plugin_state_chunks,
         "skipped": skipped,
         "sources": sources, "warnings": report.plan.warnings}))
@@ -109,14 +112,22 @@ fn import(destination: &Session, params: &Value) -> Result<(Session, Value)> {
     let skipped = skipped_json(&report);
     let (version, media_total, media_kept) = (report.version, report.media_total, report.media_kept);
     let (track_total, clip_total, clip_imported) = (report.track_total, report.clip_total, report.clip_imported);
-    let (plugin_presets, plugin_names, plugin_state_chunks) = (report.plugin_presets, report.plugin_names.clone(), report.plugin_state_chunks);
+    let (inserts_preserved, plugin_presets, plugin_names, plugin_state_chunks) =
+        (report.inserts_preserved, report.plugin_presets, report.plugin_names.clone(), report.plugin_state_chunks);
+    let timeline_records =
+        (report.plan.tempo_changes.len(), report.plan.meter_changes.len(), report.plan.markers.len(), report.plan.key_signatures.len());
+    let (tempo_changes, meter_changes, markers, key_signatures) = timeline_records;
+    let tick_converted = report.clips_skipped.tick_converted;
     let built = soundcraft_interchange::build_session(report.plan).map_err(|e| bad(e.to_string()))?;
     let empty = destination.tracks.is_empty() && destination.sources.is_empty();
     let tempo = report.tempo;
     let (mut target, mut out) = crate::aaf::finish(destination, "relative", 0, "link", true, built, decode_sources())?;
-    // The constant tempo is part of the session shell: it lands on an empty destination only.
+    // The plan's tempo change map already landed on the empty destination through the merge step;
+    // the constant tempo is the skeleton scan's fallback for plans without a map.
     let mut tempo_applied = false;
-    if let Some(bpm) = tempo {
+    if tempo_changes > 0 {
+        tempo_applied = empty;
+    } else if let Some(bpm) = tempo {
         if empty {
             match target.tempo.set_tempo(0, bpm) {
                 Ok(()) => tempo_applied = true,
@@ -132,10 +143,16 @@ fn import(destination: &Session, params: &Value) -> Result<(Session, Value)> {
     out["version"] = json!(version);
     out["tempo"] = json!(tempo);
     out["tempo_applied"] = json!(tempo_applied);
+    out["tempo_changes"] = json!(tempo_changes);
+    out["meter_changes"] = json!(meter_changes);
+    out["markers"] = json!(markers);
+    out["key_signatures"] = json!(key_signatures);
+    out["clips_tick_converted"] = json!(tick_converted);
     out["media_total"] = json!(media_total);
     out["media_kept"] = json!(media_kept);
     out["clips"] = json!(clip_total);
     out["clips_placed"] = json!(clip_imported);
+    out["inserts_preserved"] = json!(inserts_preserved);
     out["plugin_presets"] = json!(plugin_presets);
     out["plugin_names"] = json!(plugin_names);
     out["plugin_state_chunks"] = json!(plugin_state_chunks);
@@ -166,6 +183,7 @@ fn skipped_json(report: &soundcraft_interchange::ptx::PtxReport) -> Value {
         "clips_muted": sk.muted,
         "clips_fade": sk.fade,
         "clips_tick_position": sk.tick_position,
+        "clips_tick_converted": sk.tick_converted,
         "clips_group": sk.group,
         "clips_alternate_playlist": sk.alternate_playlist,
         "clips_orphan_playlist": sk.orphan_playlist,

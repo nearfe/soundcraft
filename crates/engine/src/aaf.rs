@@ -5,8 +5,8 @@ mod embedded;
 use crate::{EngineError, Result};
 use serde_json::{Value, json};
 use soundcraft_interchange::{Imported, Plan, build_session};
-use soundcraft_model::{ClipContent, ClipId, Session, SourceAudio, SourceId, TrackId};
-use soundcraft_time::MAX_POSITION;
+use soundcraft_model::{ClipContent, ClipId, MarkerId, Session, SourceAudio, SourceId, TrackId};
+use soundcraft_time::{MAX_POSITION, TempoMap};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -81,7 +81,7 @@ pub(crate) fn finish(
     offset: i64,
     media: &str,
     references: bool,
-    built: Imported,
+    mut built: Imported,
     decode: Decode,
 ) -> Result<(Session, Value)> {
     let mut incoming = built.session;
@@ -118,6 +118,19 @@ pub(crate) fn finish(
         if target.name == "Untitled" {
             target.name = incoming.name.clone();
         }
+        // The incoming timeline (tempo map, markers, key signatures) lands on the empty
+        // destination; marker ids are re-allocated in the destination's id space.
+        target.tempo = incoming.tempo;
+        target.key_signatures = std::mem::take(&mut incoming.key_signatures);
+        for mut m in std::mem::take(&mut incoming.markers) {
+            m.id = MarkerId(target.alloc());
+            target.markers.push(m);
+        }
+    } else if incoming.tempo != TempoMap::default() || !incoming.markers.is_empty() || !incoming.key_signatures.is_empty() {
+        built
+            .report
+            .warnings
+            .push("The tempo map, markers and key signatures of the incoming session were not applied: the destination session is not empty".into());
     }
     let mut source_ids = HashMap::new();
     for mut src in incoming.sources {

@@ -218,10 +218,31 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     clips = report["clips_placed"].as_u64().unwrap_or(0),
                     media = report["media_kept"].as_u64().unwrap_or(0)
                 ));
+                if let (Some(tempo_changes), Some(markers)) = (report["tempo_changes"].as_u64(), report["markers"].as_u64())
+                    && (tempo_changes > 0 || markers > 0)
+                {
+                    ui.label(crate::localized_format!(
+                        "{tempo_changes} tempo change(s), {markers} marker(s) and the meter and key signature records were imported",
+                        tempo_changes = tempo_changes,
+                        markers = markers
+                    ));
+                }
+                if let Some(converted) = report["clips_tick_converted"].as_u64().filter(|n| *n > 0) {
+                    ui.label(crate::localized_format!(
+                        "{converted} tick-positioned clip(s) were converted to samples with the session tempo map and placed",
+                        converted = converted
+                    ));
+                }
                 if report["tempo_applied"].as_bool() != Some(true)
                     && let Some(bpm) = report["tempo"].as_f64()
                 {
                     ui.label(crate::localized_format!("The {bpm} BPM tempo was not applied to this session.", bpm = bpm));
+                }
+                if let Some(inserts) = report["inserts_preserved"].as_u64().filter(|n| *n > 0) {
+                    ui.label(crate::localized_format!(
+                        "{inserts} insert plugin(s) were preserved as bypassed representations on their tracks",
+                        inserts = inserts
+                    ));
                 }
                 if ui.button(crate::localization::text("Go to first imported clip")).clicked()
                     && let Some(at) = report["first_clip_sample"].as_i64()
@@ -276,6 +297,22 @@ mod tests {
         assert!(app.engine.session().tracks.is_empty());
         let inspected = app.ptx_import.inspect();
         assert!(inspected["error"].as_str().is_some_and(|e| !e.is_empty()), "the failure is reported: {inspected}");
+    }
+    /// The report window renders a timeline record without panicking and stays open until closed.
+    #[test]
+    fn the_report_window_lists_timeline_records() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.ptx_import.report = Some(json!({
+            "tracks_merged": 72, "clips_placed": 762, "media_kept": 552,
+            "tempo_changes": 1, "meter_changes": 0, "markers": 3, "key_signatures": 0,
+            "clips_tick_converted": 27, "tempo_applied": true, "inserts_preserved": 4,
+            "warnings": []
+        }));
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))), ..Default::default() };
+        ctx.run_ui(raw, |ui| show(&mut app, ui.ctx())).textures_delta.clear();
+        assert!(app.ptx_import.report.is_some(), "the report stays up until it is closed");
     }
     /// Choosing another file drops the preview that belonged to the previous one, including an
     /// analysis still running for it.

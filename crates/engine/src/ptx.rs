@@ -16,15 +16,18 @@ fn bad(message: impl Into<String>) -> EngineError {
 }
 
 /// MIDI clips and notes a plan carries; the audio clip counters stay audio-only.
+#[cfg(not(target_arch = "wasm32"))]
 fn midi_clip_count(plan: &soundcraft_interchange::Plan) -> usize {
     plan.tracks.iter().flat_map(|t| &t.clips).filter(|c| c.midi.is_some()).count()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn midi_note_count(plan: &soundcraft_interchange::Plan) -> usize {
     plan.tracks.iter().flat_map(|t| &t.clips).filter_map(|c| c.midi.as_ref()).map(|m| m.notes.len()).sum()
 }
 
 /// The alternate playlists a plan carries, on top of every track's active one.
+#[cfg(not(target_arch = "wasm32"))]
 fn playlist_count(plan: &soundcraft_interchange::Plan) -> usize {
     plan.tracks.iter().map(|t| t.playlists.len()).sum()
 }

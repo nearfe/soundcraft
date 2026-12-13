@@ -5,7 +5,7 @@
 //! record shapes, this module reads the session's own placement blocks: every audio track's
 //! playlist names its regions, and every placement carries a sample position, a muted flag and a
 //! link to a region whose media offset and length are stored in the file. The plan is built from
-//! those facts instead of name matching. Every audio track of the session survives the import:
+//! those facts instead of name matching. Every track row of the session survives the import:
 //! a track whose playlist holds no importable clip stays on the plan as an empty track. The
 //! position formulas are the ones the vendored reader's
 //! upstream project verified against real sessions: a clip starts at `clip_start_samples` when the
@@ -16,12 +16,30 @@
 //! memory locations (markers and stored selections) and the key signatures reach the plan, and
 //! tick-only placement positions are converted to samples with that same tempo map.
 //!
-//! What is counted and reported but never imported: muted clips (the source DAW does not play
-//! them), fade shapes, group references, tick-only placements of a session without a tempo map,
-//! clips of a track's alternate playlists (only the active playlist is placed), the whole of any
-//! playlist no track row references (an orphan playlist has no track to host it), and the MIDI
-//! records (chunks and placements), which stay in the source session until MIDI tracks are
-//! imported.
+//! The mixer travels with the placement blocks. Every track row of the session reaches the plan
+//! with its kind and its inactive bit; its mixer strip keeps the fader, the per-channel panner
+//! values and the mute state (a single lane point is the static state, a longer lane rides as
+//! automation, converted through the session's tempo map when its time base is ticks), the output
+//! route and the send slots. Route names resolve the way the vendored reader's upstream project
+//! verified against real sessions: the master rows' outputs and the main-output name shapes go to
+//! the main output, hardware-shaped names go to hardware, and the rest become buses of the plan,
+//! named after the aux rows that feed them.
+//!
+//! A track's alternate playlists ride too: every playlist the session stores as an alternative of
+//! an audio track's playlist arrives as a playlist of the imported track, its placements converted
+//! exactly like the active playlist's. The main playlist stays the active one.
+//!
+//! What is counted and reported but never imported: muted audio clips (the source DAW does not
+//! play them), fade shapes, group references, tick-only placements of a session without a tempo
+//! map, and the whole of any playlist no track row references (an orphan playlist has no track to
+//! host it).
+//!
+//! The MIDI records travel too. A MIDI track's playlist stores one placement per region; each
+//! region holds a chunk of notes, controllers and SysEx. The chunk's sub-tick units (960,000 per
+//! quarter note) become the session model's ticks (960); the placement's sample position, or its
+//! tick position converted through the session's tempo map, places the clip, and the region's own
+//! length gives it its length. A looped region unrolls into its copies the way the engine's loop
+//! command makes them — the copies share one loop-group id. Muted MIDI placements arrive muted.
 //!
 //! # Untrusted input
 //! The reader bounds everything itself; every counter here only tallies entries the reader
@@ -30,17 +48,43 @@
 use std::collections::{HashMap, HashSet};
 
 use ptx_format::decode::PtxDocument;
-use ptx_format::decode::clips::{AudioPlacement, Region};
+use ptx_format::decode::clips::{AudioPlacement, ClipLoop, MidiPlacement, Region};
+use ptx_format::decode::midi::MidiChunk;
+use ptx_format::decode::mixer::Strip;
 use ptx_format::decode::plugins::Insert as PtxInsert;
 use ptx_format::decode::tracks::{Track, TrackPlaylists};
 
 use crate::ptx::{SkipCounts, name_candidates, row_stem};
-use crate::{ImportClip, ImportInsert, ImportKey, ImportMarker, ImportTrack, Media, MeterChange, Rational, TempoChange};
+use crate::{
+    ImportBus, ImportClip, ImportInsert, ImportKey, ImportLane, ImportMarker, ImportMidi, ImportMidiCtrl, ImportMidiNote, ImportMidiSysex,
+    ImportMixer, ImportPlaylist, ImportPoint, ImportRoute, ImportSend, ImportTrack, Media, MeterChange, Rational, TempoChange,
+};
 use soundcraft_time::MAX_POSITION;
 use std::collections::BTreeMap;
 
 /// Sample positions at or above this value carry the bias the placement blocks store.
 const SAMPLE_BIAS: i64 = 1_000_000_000_000;
+
+/// A looped MIDI region unrolls into at most this many copies; a session storing more keeps the
+/// count it can afford, and the excess is reported.
+const MAX_LOOP_COPIES: u32 = 64;
+
+/// The MIDI placement tally, reported in the import warnings. `clip_imported` on the plan keeps the
+/// audio placements only, so these counts stay here rather than joining the shared skip buckets.
+#[derive(Debug, Default)]
+struct MidiStats {
+    clips: usize,
+    notes: usize,
+    ctrls: usize,
+    sysex: usize,
+    loops: usize,
+    capped: usize,
+    muted: usize,
+    unknown_kind: usize,
+    orphan: usize,
+    no_content: usize,
+    overflow: usize,
+}
 
 /// The structure the placement blocks yielded, in the shape `read_ptx` needs.
 pub(crate) struct KitStructure {
@@ -49,11 +93,15 @@ pub(crate) struct KitStructure {
     pub warnings: Vec<String>,
     pub clip_total: usize,
     pub clip_imported: usize,
+    /// MIDI clips that reached the plan; kept out of `clip_imported` so the audio placement
+    /// invariant (every playlist entry classified exactly once) holds.
+    pub midi_clips: usize,
     pub counts: SkipCounts,
     pub tempo_changes: Vec<TempoChange>,
     pub meter_changes: Vec<MeterChange>,
     pub markers: Vec<ImportMarker>,
     pub key_signatures: Vec<ImportKey>,
+    pub buses: Vec<ImportBus>,
 }
 
 /// Decode the raw session bytes with the vendored reader and map the result. `None` when the
@@ -78,51 +126,119 @@ fn map_document(doc: &PtxDocument, sources: &[Media], hz: u32) -> KitStructure {
     let mut clip_imported = 0usize;
     let mut inserts_total = 0usize;
     let mut orphan_names: Vec<String> = Vec::new();
+    let mut midi_stats = MidiStats::default();
+    let mut next_loop = 0u64;
+    // Alternate playlists placed as playlists of their track; the name set keeps every placement
+    // classified exactly once (a name another track already consumed as its active playlist, or
+    // that an earlier track's alternates consumed, is never placed twice).
+    let mut alt_names: HashSet<String> = HashSet::new();
+    let mut alt_playlists_total = 0usize;
     // The session's own tempo change map converts tick-only placement positions to samples.
     let tempo_refs: Vec<(u64, f64)> = doc.tempo_used.iter().map(|t| (t.ticks, t.bpm)).collect();
+    let ctx = PlaceCtx { doc, sources, hz, by_stem: &by_stem, tempo_refs: &tempo_refs };
 
-    for track in doc.tracks.iter().filter(|t| t.kind == 0) {
-        // Every audio track row survives, even one whose playlist is missing or empty: the
-        // imported layout mirrors the session's own track list. An empty track takes its channel
-        // layout from the track row.
-        let (placed_channels, placed) = match active_of.get(&track.name) {
-            Some(entries) => place_playlist(entries, doc, sources, hz, &by_stem, &tempo_refs, &mut counts),
-            None => (None, Vec::new()),
+    // Mixer strips key off the track index they were stored against; each track takes its first
+    // strip, the one the session stores as its main strip.
+    let mut strips_by_track: HashMap<usize, Vec<&Strip>> = HashMap::new();
+    for s in &doc.strips {
+        if let Some(ti) = s.track {
+            strips_by_track.entry(ti).or_default().push(s);
+        }
+    }
+    // Route names resolve against the names the session itself uses: the master rows' outputs are
+    // the main output, and the aux rows' inputs name the internal buses they feed.
+    let main_outs: HashSet<String> = doc.tracks.iter().filter(|t| t.kind == 5).filter_map(|t| t.output.clone()).collect();
+    let mut aux_inputs: HashMap<String, u16> = HashMap::new();
+    for t in doc.tracks.iter().filter(|t| t.kind == 2 || t.track_type == "RoutingFolder") {
+        if let Some(name) = &t.input {
+            aux_inputs.entry(name.clone()).or_insert(if t.stereo { 2 } else { 1 });
+        }
+    }
+    let mut bus_formats: BTreeMap<String, u16> = BTreeMap::new();
+
+    let mut sends_total = 0usize;
+    for (index, track) in doc.tracks.iter().enumerate() {
+        // Every track row survives, even one whose playlist is missing or empty: the imported
+        // layout mirrors the session's own track list. The playlist lookup stays with the audio
+        // rows, so a non-audio row sharing a name cannot take a clip.
+        let (placed_channels, mut placed) = if track.kind == 0 {
+            match active_of.get(&track.name) {
+                Some(entries) => place_playlist(&ctx, entries, &mut counts),
+                None => (None, Vec::new()),
+            }
+        } else {
+            (None, Vec::new())
         };
         clip_imported += placed.len();
+        // A MIDI track's playlist rows index the placement list the route names and the MIDI
+        // placements share, so `active_index` picks its placements directly.
+        if let Some(TrackPlaylists::Midi { active_index, .. }) = doc.track_playlists.get(&track.name) {
+            placed.extend(place_midi(doc.placements.get(*active_index), doc, hz, &tempo_refs, &mut next_loop, &mut midi_stats));
+        }
         let channels = placed_channels.unwrap_or(if track.stereo { 2 } else { 1 });
+        let alt_playlists = if track.kind == 0 {
+            place_alternates(&ctx, track, channels, &playlists, &active_names, &mut alt_names, &mut counts)
+        } else {
+            Vec::new()
+        };
+        alt_playlists_total += alt_playlists.len();
+        clip_imported += alt_playlists.iter().map(|p| p.clips.len()).sum::<usize>();
         inserts_total += track.inserts.as_ref().map_or(0, Vec::len);
+        let strip = strips_by_track.get(&index).and_then(|v| v.first()).copied();
+        let (mixer, automation) = match strip {
+            Some(s) => strip_mixer(s, track.stereo, hz, &tempo_refs),
+            None => (None, Vec::new()),
+        };
+        let output = resolve_route(track.output.as_deref(), &main_outs, &aux_inputs, &mut bus_formats, channels);
+        let sends = strip.map_or_else(Vec::new, |s| send_slots(s, &main_outs, &aux_inputs, &mut bus_formats));
+        sends_total += sends.len();
         import_tracks.push(ImportTrack {
             name: unique_name(&track.name, &mut taken_names),
             channels,
             clips: placed,
             inserts: track_inserts(track, doc),
+            kind: kind_name(track.kind).to_string(),
+            inactive: track.active == Some(false),
+            output,
+            mixer,
+            sends,
+            automation,
+            playlists: alt_playlists,
         });
     }
 
-    // Every playlist entry is classified exactly once: the active playlists placed above, the
-    // alternate playlists of a track, and the playlists no track row references.
+    // Every playlist entry is classified exactly once: the active and alternate playlists placed
+    // above, and the playlists no track row references.
     let mut clip_total = 0usize;
     for (name, entries) in &playlists {
         clip_total += entries.len();
-        if active_names.contains(name) {
+        if active_names.contains(name) || alt_names.contains(name) {
             continue;
         }
-        if doc.tracks.iter().any(|t| playlist_is_alternate(doc, t, name)) {
-            counts.alternate_playlist += entries.len();
-        } else {
-            counts.orphan_playlist += entries.len();
-            if orphan_names.len() < 8 {
-                orphan_names.push(name.clone());
-            }
+        counts.orphan_playlist += entries.len();
+        if orphan_names.len() < 8 {
+            orphan_names.push(name.clone());
         }
     }
 
     let mut warnings = vec![format!(
-        "The plan carries {} track(s) and {} placed clip(s), read from the session's own placement blocks: a clip starts at its sample position minus its region sync offset and reads its media from its region offset. The tempo change map, meter changes, markers and key signatures were imported with the session. Muted clips, fades, group references, stereo-pair twins, alternate playlists and orphan playlists are counted and reported, not imported. Automation curves, routing internals and MIDI records were not imported.",
+        "The plan carries {} track(s) and {} placed clip(s), read from the session's own placement blocks: a clip starts at its sample position minus its region sync offset and reads its media from its region offset. The tempo change map, meter changes, markers and key signatures were imported with the session. Muted audio clips, fades, group references, stereo-pair twins and orphan playlists are counted and reported, not imported.",
         import_tracks.len(),
         clip_imported
     )];
+    let routed = import_tracks.iter().filter(|t| t.output.is_some()).count();
+    if routed > 0 || !bus_formats.is_empty() {
+        warnings.push(format!(
+            "{routed} track output(s) were routed by the session's own route names and {} internal bus(es) were created for the routes that name one.",
+            bus_formats.len()
+        ));
+    }
+    let mixer_strips = import_tracks.iter().filter(|t| t.mixer.is_some()).count();
+    if mixer_strips > 0 || sends_total > 0 {
+        warnings.push(format!(
+            "{mixer_strips} mixer strip(s) and {sends_total} send(s) kept their stored state: a single lane point is the static fader/pan/mute, a longer lane rides as automation; a send follows the main pan."
+        ));
+    }
     if counts.muted > 0 {
         warnings.push(format!("{} muted clip(s) were not imported: the source DAW does not play them.", counts.muted));
     }
@@ -145,21 +261,18 @@ fn map_document(doc: &PtxDocument, sources: &[Media], hz: u32) -> KitStructure {
             counts.orphan_playlist
         ));
     }
-    if counts.alternate_playlist > 0 {
-        warnings
-            .push(format!("{} placement(s) sit on alternate playlists of a track; only the active playlist is placed.", counts.alternate_playlist));
+    if alt_playlists_total > 0 {
+        warnings.push(format!(
+            "{alt_playlists_total} alternate playlist(s) were imported as additional playlists of their tracks; the main playlist stays the active one."
+        ));
     }
     if inserts_total > 0 {
         warnings.push(format!(
             "{inserts_total} insert plugin(s) were preserved as bypassed representations on the tracks that held them: the session keeps each plugin name, manufacturer, preset and its numeric parameters, but another product's plugin audio state cannot be recreated here, so none of them runs until it is replaced."
         ));
     }
-    let midi_chunks = doc.midi_lists.len();
-    let midi_placements: usize = doc.placements.iter().map(Vec::len).sum();
-    if midi_chunks > 0 || midi_placements > 0 {
-        warnings.push(format!(
-            "{midi_chunks} MIDI chunk(s) and {midi_placements} MIDI placement(s) were detected but not imported: MIDI track import is not part of this reader yet; the records stay in the source session."
-        ));
+    if let Some(midi_warning) = midi_warning(&midi_stats) {
+        warnings.push(midi_warning);
     }
 
     // A source tick spans 1/1000 of a session-model tick (the file stores 960,000 ticks per
@@ -187,6 +300,7 @@ fn map_document(doc: &PtxDocument, sources: &[Media], hz: u32) -> KitStructure {
         })
         .collect();
     let key_signatures: Vec<ImportKey> = doc.key_signatures.iter().map(|k| ImportKey { tick: k.ticks / tick_ratio, key: k.key.clone() }).collect();
+    let buses: Vec<ImportBus> = bus_formats.into_iter().map(|(name, channels)| ImportBus { name, channels }).collect();
 
     KitStructure {
         tracks_total: doc.tracks.len(),
@@ -194,12 +308,214 @@ fn map_document(doc: &PtxDocument, sources: &[Media], hz: u32) -> KitStructure {
         warnings,
         clip_total,
         clip_imported,
+        midi_clips: midi_stats.clips,
         counts,
         tempo_changes,
         meter_changes,
         markers,
         key_signatures,
+        buses,
     }
+}
+
+/// The MIDI import report: the imported content tallies and every bucket that did not reach the
+/// plan. `None` when nothing about MIDI happened at all.
+fn midi_warning(stats: &MidiStats) -> Option<String> {
+    if stats.notes == 0
+        && stats.ctrls == 0
+        && stats.sysex == 0
+        && stats.orphan == 0
+        && stats.no_content == 0
+        && stats.overflow == 0
+        && stats.unknown_kind == 0
+    {
+        return None;
+    }
+    let mut w = format!(
+        "{} MIDI clip(s) were imported with {} note(s), {} controller event(s) and {} SysEx packet(s); the session's sub-tick units (960,000 per quarter note) became the session model's ticks.",
+        stats.clips, stats.notes, stats.ctrls, stats.sysex
+    );
+    if stats.loops > 0 {
+        w.push_str(&format!(" {} looped region(s) unrolled into copies sharing one loop-group id each.", stats.loops));
+    }
+    if stats.muted > 0 {
+        w.push_str(&format!(" {} placement(s) arrived muted, as stored.", stats.muted));
+    }
+    if stats.capped > 0 {
+        w.push_str(&format!(" {} loop(s) store more than {} copies; the excess was not unrolled.", stats.capped, MAX_LOOP_COPIES));
+    }
+    if stats.unknown_kind > 0 {
+        w.push_str(&format!(" {} controller lane(s) carry a kind the session model does not know and were left out.", stats.unknown_kind));
+    }
+    if stats.orphan > 0 {
+        w.push_str(&format!(" {} placement(s) name a region the session does not store and were reported, not placed.", stats.orphan));
+    }
+    if stats.no_content > 0 {
+        w.push_str(&format!(" {} region(s) reference no MIDI list in the session and were reported, not placed.", stats.no_content));
+    }
+    if stats.overflow > 0 {
+        w.push_str(&format!(" {} placement(s) fall outside the session time limit and were reported, not placed.", stats.overflow));
+    }
+    Some(w)
+}
+
+/// The session's numeric track kind becomes the plan's kind name. A kind the plan does not know
+/// lands as an aux row: it has no playlist and no clip, and the aux row keeps whatever mixer
+/// state its strip stored.
+fn kind_name(kind: u16) -> &'static str {
+    match kind {
+        0 => "audio",
+        1 => "midi",
+        2 => "aux",
+        5 => "master",
+        7 => "instrument",
+        9 => "vca",
+        11 => "folder",
+        _ => "aux",
+    }
+}
+
+/// A lane value in tenths of a dB: the source stores "-inf" as -1440, and the plan keeps it as
+/// the -144 dB floor of the session model.
+fn tenths_db(tenths: i16) -> f64 {
+    if tenths <= -1440 { -144.0 } else { f64::from(tenths) / 10.0 }
+}
+
+/// A lane pan value: the source stores hundredths of full scale, the plan stores the panner's
+/// -1..1 range.
+fn pan_value(raw: i16) -> f64 {
+    (f64::from(raw) / 100.0).clamp(-1.0, 1.0)
+}
+
+/// Resolve one route name into a plan route. The heuristics are the ones the vendored reader's
+/// upstream project verified against real sessions: the master rows' outputs and the main-output
+/// name shapes go to the main output, hardware-shaped names that no aux row feeds go to hardware,
+/// and everything else to a bus — created in the plan's bus list with the channel count of the
+/// aux row that names it as input, or the routing track's own layout. `None` when the row stored
+/// no route name at all: the track keeps whatever output the destination already gives it.
+fn resolve_route(
+    raw: Option<&str>,
+    main_outs: &HashSet<String>,
+    aux_inputs: &HashMap<String, u16>,
+    bus_formats: &mut BTreeMap<String, u16>,
+    default_channels: u16,
+) -> Option<ImportRoute> {
+    let name = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    let lower = name.to_ascii_lowercase();
+    if lower == "none" || lower == "no output" || lower == "no input" {
+        return Some(ImportRoute::None);
+    }
+    if bus_formats.contains_key(name) {
+        return Some(ImportRoute::Bus { name: name.to_string() });
+    }
+    let aux_input = aux_inputs.contains_key(name);
+    let speaker_shaped = lower.contains("speakers") || lower.contains("headphones") || lower.contains("built-in") || lower.contains("aggregate");
+    if main_outs.contains(name)
+        || lower == "out 1-2"
+        || lower == "main"
+        || lower.starts_with("out 1")
+        || lower.contains("main out")
+        || (!aux_input && speaker_shaped)
+    {
+        return Some(ImportRoute::Main);
+    }
+    if !aux_input && (lower.starts_with("in ") || lower.starts_with("out ") || lower.starts_with("mic") || lower.starts_with("line")) {
+        return Some(ImportRoute::Hardware(name.to_string()));
+    }
+    // The bus layout comes from the aux row that feeds it; a route no aux row names falls back to
+    // the routing track's own layout.
+    let channels = aux_inputs.get(name).copied().unwrap_or(default_channels);
+    bus_formats.entry(name.to_string()).or_insert(channels);
+    Some(ImportRoute::Bus { name: name.to_string() })
+}
+
+/// The static mixer state of one strip and its automation lanes. The source stores the current
+/// fader, panner and mute as the lane's first point, so a single-point lane is the static state
+/// and a longer lane rides as automation. A lane time base of ticks converts through the
+/// session's own tempo change map; a sample time base carries sample positions.
+fn strip_mixer(strip: &Strip, stereo: bool, hz: u32, tempo_refs: &[(u64, f64)]) -> (Option<ImportMixer>, Vec<ImportLane>) {
+    let is_ticks = strip.lane_time_base.as_deref() == Some("ticks");
+    let at = |t: u64| {
+        if is_ticks { (ptx_format::primitives::ticks_to_seconds(t as f64, tempo_refs) * f64::from(hz)).max(0.0) as u64 } else { t }
+    };
+    let mut mixer = ImportMixer { volume_db: None, pan: Vec::new(), mute: None };
+    let mut lanes: Vec<ImportLane> = Vec::new();
+    mixer.volume_db = match strip.volume_db {
+        Some(v) if v.is_finite() => Some(v.max(-144.0)),
+        Some(_) => Some(-144.0),
+        None => strip.volume.first().map(|&(_, t)| tenths_db(t)),
+    };
+    if strip.volume.len() > 1 {
+        lanes.push(ImportLane {
+            param: "volume".to_string(),
+            points: strip.volume.iter().map(|&(t, v)| ImportPoint { at: at(t), value: tenths_db(v) }).collect(),
+        });
+    }
+    if let Some(&(_, p0)) = strip.pan.first() {
+        mixer.pan.push(pan_value(p0));
+        if stereo && let Some(&(_, p1)) = strip.pan2.first() {
+            mixer.pan.push(pan_value(p1));
+        }
+    }
+    if strip.pan.len() > 1 {
+        lanes.push(ImportLane {
+            param: "pan".to_string(),
+            points: strip.pan.iter().map(|&(t, v)| ImportPoint { at: at(t), value: pan_value(v) }).collect(),
+        });
+    }
+    if stereo && strip.pan2.len() > 1 {
+        lanes.push(ImportLane {
+            param: "pan2".to_string(),
+            points: strip.pan2.iter().map(|&(t, v)| ImportPoint { at: at(t), value: pan_value(v) }).collect(),
+        });
+    }
+    if let Some(&(_, m)) = strip.mute.first() {
+        mixer.mute = Some(m > 0);
+    }
+    if strip.mute.len() > 1 {
+        lanes.push(ImportLane {
+            param: "mute".to_string(),
+            points: strip.mute.iter().map(|&(t, v)| ImportPoint { at: at(t), value: if v > 0 { 1.0 } else { 0.0 } }).collect(),
+        });
+    }
+    let mixer = if mixer.volume_db.is_none() && mixer.pan.is_empty() && mixer.mute.is_none() { None } else { Some(mixer) };
+    (mixer, lanes)
+}
+
+/// The send strips of one track, in the order the session stores them. A send whose target
+/// resolves to no output is skipped, the way the source stores it. The level is the stored
+/// volume, the "-inf" sentinel becomes the plan's -144 dB floor, and a missing volume falls back
+/// to the first lane point (full scale when there is none).
+fn send_slots(
+    strip: &Strip,
+    main_outs: &HashSet<String>,
+    aux_inputs: &HashMap<String, u16>,
+    bus_formats: &mut BTreeMap<String, u16>,
+) -> Vec<ImportSend> {
+    strip
+        .sends
+        .iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(position, snd)| {
+            let target = resolve_route(snd.output.as_deref(), main_outs, aux_inputs, bus_formats, 2)?;
+            if target == ImportRoute::None {
+                return None;
+            }
+            let level_db = match snd.volume_db {
+                Some(v) if v.is_finite() => v.max(-144.0),
+                Some(_) => -144.0,
+                None => snd.volume.first().map(|&(_, t)| tenths_db(t)).unwrap_or(0.0),
+            };
+            Some(ImportSend {
+                slot: u16::try_from(position).unwrap_or(u16::MAX),
+                target,
+                level_db,
+                mute: snd.mute.first().is_some_and(|&(_, v)| v > 0),
+                pre_fader: snd.post_fader == Some(false),
+            })
+        })
+        .collect()
 }
 
 /// The playlist entries per playlist name, in the trust order the vendored reader's upstream
@@ -256,25 +572,54 @@ fn active_playlists(doc: &PtxDocument, playlists: &HashMap<String, Vec<AudioPlac
     (out, used)
 }
 
-fn playlist_is_alternate(doc: &PtxDocument, track: &Track, name: &str) -> bool {
-    match doc.track_playlists.get(&track.name) {
-        Some(TrackPlaylists::Audio { alternates, .. }) => alternates.iter().any(|a| a.name == name),
-        _ => false,
+/// The read-only session context one playlist placement needs: the document, its media, the sample
+/// rate, the stem lookup and the tempo change map.
+struct PlaceCtx<'a> {
+    doc: &'a PtxDocument,
+    sources: &'a [Media],
+    hz: u32,
+    by_stem: &'a HashMap<String, usize>,
+    tempo_refs: &'a [(u64, f64)],
+}
+
+/// The track's alternate playlists, each placed exactly like the active playlist and carried as a
+/// playlist of the imported track. A name another track already consumes (as its active playlist,
+/// or through an earlier track's alternates) places once; an alternate whose clips do not match
+/// the track's layout is reported, never placed — the builder would refuse the mix.
+fn place_alternates(
+    ctx: &PlaceCtx,
+    track: &Track,
+    channels: u16,
+    playlists: &HashMap<String, Vec<AudioPlacement>>,
+    active_names: &HashSet<String>,
+    alt_names: &mut HashSet<String>,
+    counts: &mut SkipCounts,
+) -> Vec<ImportPlaylist> {
+    let PlaceCtx { doc, .. } = ctx;
+    let Some(TrackPlaylists::Audio { alternates, .. }) = doc.track_playlists.get(&track.name) else { return Vec::new() };
+    let mut out: Vec<ImportPlaylist> = Vec::new();
+    for alt in alternates {
+        if active_names.contains(&alt.name) || !alt_names.insert(alt.name.clone()) {
+            continue;
+        }
+        let Some(entries) = playlists.get(&alt.name) else { continue };
+        let (alt_channels, clips) = place_playlist(ctx, entries, counts);
+        if !clips.is_empty() && alt_channels != Some(channels) {
+            counts.channel_mismatch += clips.len();
+            continue;
+        }
+        if !clips.is_empty() {
+            out.push(ImportPlaylist { name: alt.name.clone(), clips });
+        }
     }
+    out
 }
 
 /// Place one playlist's entries on one track, returning the track's channel layout (when at
 /// least one clip placed) and the clips. Every entry is tallied into exactly one bucket; a
 /// placement whose region window does not fit the media is reported, never guessed.
-fn place_playlist(
-    entries: &[AudioPlacement],
-    doc: &PtxDocument,
-    sources: &[Media],
-    hz: u32,
-    by_stem: &HashMap<String, usize>,
-    tempo_refs: &[(u64, f64)],
-    counts: &mut SkipCounts,
-) -> (Option<u16>, Vec<ImportClip>) {
+fn place_playlist(ctx: &PlaceCtx, entries: &[AudioPlacement], counts: &mut SkipCounts) -> (Option<u16>, Vec<ImportClip>) {
+    let PlaceCtx { doc, sources, hz, by_stem, tempo_refs } = *ctx;
     let audio_regions: Vec<&Region> = doc.regions.iter().filter(|r| r.list.is_none()).collect();
     let mut placed: Vec<ImportClip> = Vec::new();
     let mut placed_windows: HashSet<(i64, String)> = HashSet::new();
@@ -361,6 +706,9 @@ fn place_playlist(
             start: Rational(start, i64::from(hz)),
             end: Rational(end, i64::from(hz)),
             offset: Rational(region.start as i64, i64::from(hz)),
+            midi: None,
+            muted: false,
+            loop_id: None,
         });
     }
     (track_channels, placed)
@@ -396,6 +744,178 @@ fn tick_position_start(entry: &AudioPlacement, tempo_refs: &[(u64, f64)], region
     }
     let sync = region.and_then(|r| r.sync_offset).and_then(|s| i64::try_from(s).ok()).unwrap_or(0);
     Some(start - sync)
+}
+
+/// A source tick becomes a session-model tick: the file stores 960,000 ticks per quarter note, the
+/// session model 960, so one source tick is one thousandth of a model tick. The conversion rounds,
+/// matching the vendored reader's upstream project.
+fn model_ticks(ticks: u64) -> u64 {
+    let ratio = (ptx_format::primitives::TPQ_U64 / soundcraft_time::TICKS_PER_QUARTER as u64).max(1);
+    ticks.saturating_add(ratio / 2) / ratio
+}
+
+/// One MIDI chunk as plan data. Notes and controllers keep the session model's field clamps (pitch
+/// and program 0..127, velocity 1..127), every tick passes through [`model_ticks`], a stored
+/// bank/program list becomes the bank-select and program-change events that encode it, and an MPE
+/// curve assigns its channel to the note it starts and carries its points on that channel.
+fn midi_payload(chunk: &MidiChunk, stats: &mut MidiStats) -> ImportMidi {
+    let mut midi = ImportMidi { notes: Vec::new(), ctrls: Vec::new(), sysex: Vec::new() };
+    for &[start, key, length, velocity] in &chunk.notes {
+        midi.notes.push(ImportMidiNote {
+            start: model_ticks(start),
+            pitch: key.min(127) as u8,
+            length: model_ticks(length),
+            velocity: velocity.clamp(1, 127) as u8,
+            channel: 0,
+        });
+        stats.notes += 1;
+    }
+    for ctrl in &chunk.controllers {
+        let Some(kind) = ctrl.kind.as_str() else {
+            stats.unknown_kind += 1;
+            continue;
+        };
+        if kind == "program" && ctrl.program_banks.as_ref().is_some_and(|banks| !banks.is_empty()) {
+            for bank in ctrl.program_banks.iter().flatten() {
+                let tick = model_ticks(bank.ticks);
+                for (number, value) in [(0u8, bank.bank_msb), (32, bank.bank_lsb)] {
+                    midi.ctrls.push(ImportMidiCtrl { tick, kind: "controller".to_string(), number, value: value.min(127) as i32, channel: 0 });
+                    stats.ctrls += 1;
+                }
+                midi.ctrls.push(ImportMidiCtrl { tick, kind: "program".to_string(), number: 0, value: bank.program.min(127) as i32, channel: 0 });
+                stats.ctrls += 1;
+            }
+            continue;
+        }
+        push_ctrl_points(&mut midi, kind, ctrl.number, &ctrl.points, 0, stats);
+    }
+    for curve in &chunk.mpe_curves {
+        let channel = curve.mpe_channel.saturating_sub(1).min(15);
+        let key = curve.key.min(127);
+        let note_start = model_ticks(curve.note_start);
+        for note in &mut midi.notes {
+            if note.start == note_start && note.pitch == key {
+                note.channel = channel;
+            }
+        }
+        let Some(kind) = curve.kind.as_str() else {
+            stats.unknown_kind += 1;
+            continue;
+        };
+        push_ctrl_points(&mut midi, kind, curve.number, &curve.points, channel, stats);
+    }
+    for (tick, hex) in &chunk.sysex {
+        midi.sysex.push(ImportMidiSysex { tick: model_ticks(*tick), data: hex.clone() });
+        stats.sysex += 1;
+    }
+    midi
+}
+
+fn push_ctrl_points(midi: &mut ImportMidi, kind: &str, number: u8, points: &[[i64; 2]], channel: u8, stats: &mut MidiStats) {
+    for &[raw_tick, raw_value] in points {
+        let tick = u64::try_from(raw_tick.max(0)).unwrap_or(u64::MAX);
+        midi.ctrls.push(ImportMidiCtrl {
+            tick: model_ticks(tick),
+            kind: kind.to_string(),
+            number,
+            value: i32::try_from(raw_value).unwrap_or(0),
+            channel,
+        });
+        stats.ctrls += 1;
+    }
+}
+
+/// Place one MIDI track's placements: one clip per placement, its region's chunk converted by
+/// [`midi_payload`], its position the stored sample position (bias removed) or its tick position
+/// through the session's tempo map, its length the region's own length. A looped region unrolls
+/// into its copies the way the engine's loop command makes them: the copies share one loop-group id.
+fn place_midi(
+    entries: Option<&Vec<MidiPlacement>>,
+    doc: &PtxDocument,
+    hz: u32,
+    tempo_refs: &[(u64, f64)],
+    next_loop: &mut u64,
+    stats: &mut MidiStats,
+) -> Vec<ImportClip> {
+    let mut out = Vec::new();
+    let Some(entries) = entries else { return out };
+    let midi_regions: Vec<&Region> = doc.regions.iter().filter(|r| r.list.is_some()).collect();
+    let ticks_to_samples = |ticks: u64| (ptx_format::primitives::ticks_to_seconds(ticks as f64, tempo_refs) * f64::from(hz)) as i64;
+    for mp in entries {
+        let Some(region) = midi_regions.get(usize::from(mp.region)) else {
+            stats.orphan += 1;
+            continue;
+        };
+        let Some(list) = region.list.and_then(|l| usize::try_from(l).ok()).and_then(|i| doc.midi_lists.get(i)) else {
+            stats.no_content += 1;
+            continue;
+        };
+        let payload = midi_payload(list, stats);
+        let start = match mp.samples {
+            Some(s) => {
+                if s >= SAMPLE_BIAS {
+                    s - SAMPLE_BIAS
+                } else {
+                    s
+                }
+            }
+            None => ticks_to_samples(mp.ticks.unwrap_or(0)),
+        };
+        let length = ticks_to_samples(region.length).max(1);
+        let (iter_samples, count) = match &mp.loop_info {
+            Some(lp) => {
+                stats.loops += 1;
+                if lp.count > MAX_LOOP_COPIES {
+                    stats.capped += 1;
+                }
+                (loop_iter_samples(lp, length, ticks_to_samples), i64::from(lp.count.clamp(1, MAX_LOOP_COPIES)))
+            }
+            None => (length, 1),
+        };
+        if !(0..=MAX_POSITION).contains(&start) || start.saturating_add(iter_samples.saturating_mul(count)) > MAX_POSITION {
+            stats.overflow += 1;
+            continue;
+        }
+        if mp.muted {
+            stats.muted += 1;
+        }
+        let loop_id = mp.loop_info.as_ref().map(|_| {
+            *next_loop = next_loop.saturating_add(1);
+            *next_loop
+        });
+        let name = if region.name.is_empty() { format!("clip-{}", out.len() + 1) } else { region.name.clone() };
+        for i in 0..count {
+            let clip_start = start.saturating_add(iter_samples.saturating_mul(i));
+            out.push(ImportClip {
+                name: name.clone(),
+                source: String::new(),
+                start: Rational(clip_start, i64::from(hz)),
+                end: Rational(clip_start.saturating_add(iter_samples), i64::from(hz)),
+                offset: Rational(0, 1),
+                midi: Some(payload.clone()),
+                muted: mp.muted,
+                loop_id,
+            });
+            stats.clips += 1;
+        }
+    }
+    out
+}
+
+/// The sample length of one loop iteration: the stored iteration samples win, then the iteration
+/// ticks, then the trim ticks converted through the session's tempo map, then the region's own
+/// length. Every source falls back to at least one sample.
+fn loop_iter_samples(lp: &ClipLoop, base_len: i64, ticks_to_samples: impl Fn(u64) -> i64) -> i64 {
+    if let Some(&s) = lp.iter_samples.as_ref().filter(|&&v| v > 0) {
+        return i64::try_from(s).unwrap_or(base_len).max(1);
+    }
+    if let Some(&t) = lp.iter_ticks.as_ref().filter(|&&v| v > 0) {
+        return ticks_to_samples(t).max(1);
+    }
+    if let Some(&t) = lp.trim_ticks.as_ref().filter(|&&v| v > 0) {
+        return ticks_to_samples(t).max(1);
+    }
+    base_len.max(1)
 }
 
 /// The source a region reads: the stem the session lists the region under (by index), else the
@@ -575,6 +1095,28 @@ mod tests {
         }
     }
 
+    fn strip(track: usize, output: Option<&str>) -> Strip {
+        Strip {
+            output: output.map(str::to_string),
+            stem_index: None,
+            volume: Vec::new(),
+            pan: Vec::new(),
+            pan2: Vec::new(),
+            volume_db: None,
+            lfe: Vec::new(),
+            lfe_db: None,
+            mute: Vec::new(),
+            active: None,
+            record_enable: None,
+            dest_path: None,
+            post_fader: None,
+            lane_time_base: None,
+            channel: None,
+            track: Some(track),
+            sends: None,
+        }
+    }
+
     fn kick_source() -> Media {
         Media {
             key: "ptx-0".to_string(),
@@ -587,9 +1129,10 @@ mod tests {
     }
 
     #[test]
-    fn each_clip_lands_on_its_own_track_and_empty_audio_tracks_survive() {
+    fn each_clip_lands_on_its_own_track_and_every_track_row_survives() {
         // The Kick track's active playlist places one clip; the stereo Bus track has no playlist
-        // row at all and must still reach the plan; the aux row (kind 2) has no audio playlist.
+        // row at all and must still reach the plan; the aux row (kind 2) has no audio playlist
+        // either, but every track row of the session reaches the plan with its kind.
         let tracks = vec![audio_track("Kick", 0, false), audio_track("Bus", 0, true), audio_track("Verb", 2, true)];
         let mut track_playlists = BTreeMap::new();
         track_playlists
@@ -597,15 +1140,188 @@ mod tests {
         let doc = doc_with(tracks, track_playlists, vec![("Kick".to_string(), vec![entry(Some(96_000), None)])]);
         let kit = map_document(&doc, &[kick_source()], 48_000);
 
-        assert_eq!(kit.import_tracks.len(), 2, "only audio rows reach the plan: {:?}", kit.import_tracks);
+        assert_eq!(kit.import_tracks.len(), 3, "every track row reaches the plan: {:?}", kit.import_tracks);
         let kick = kit.import_tracks.iter().find(|t| t.name == "Kick").expect("Kick track");
         assert_eq!(kick.clips.len(), 1, "the clip lands on the track its playlist names");
         assert_eq!(kick.channels, 1);
+        assert_eq!(kick.kind, "audio");
         let Rational(start, hz) = kick.clips[0].start;
         assert_eq!(start / hz, 2, "the clip keeps its stored position");
         let bus = kit.import_tracks.iter().find(|t| t.name == "Bus").expect("Bus track");
         assert!(bus.clips.is_empty());
         assert_eq!(bus.channels, 2, "an empty stereo track keeps its channel layout");
+        let verb = kit.import_tracks.iter().find(|t| t.name == "Verb").expect("Verb track");
+        assert_eq!(verb.kind, "aux");
+        assert!(verb.clips.is_empty(), "a non-audio row never places a playlist");
+    }
+
+    #[test]
+    fn alternate_playlists_place_as_playlists_of_their_track() {
+        // The Kick track stores an alternate playlist "Kick.01" next to its active one; both
+        // place, and the alternate rides as a playlist of the imported track.
+        let mut track_playlists = BTreeMap::new();
+        track_playlists.insert(
+            "Kick".to_string(),
+            TrackPlaylists::Audio {
+                active: "Kick".to_string(),
+                channel_playlists: vec![0],
+                alternates: vec![ptx_format::decode::tracks::AudioPlaylistAlt { name: "Kick.01".to_string(), channel_playlists: vec![1] }],
+            },
+        );
+        let doc = doc_with(
+            vec![audio_track("Kick", 0, false)],
+            track_playlists,
+            vec![("Kick".to_string(), vec![entry(Some(96_000), None)]), ("Kick.01".to_string(), vec![entry(Some(192_000), None)])],
+        );
+        let kit = map_document(&doc, &[kick_source()], 48_000);
+
+        let kick = kit.import_tracks.iter().find(|t| t.name == "Kick").expect("Kick track");
+        assert_eq!(kick.clips.len(), 1, "the active playlist still places its own clip");
+        assert_eq!(kick.playlists.len(), 1, "the alternate becomes a playlist of the track");
+        assert_eq!(kick.playlists[0].name, "Kick.01");
+        let Rational(start, hz) = kick.playlists[0].clips[0].start;
+        assert_eq!(start / hz, 4, "the alternate placement keeps its stored position");
+        assert_eq!(kit.clip_imported, 2, "both placements count as placed");
+        assert_eq!(kit.clip_total, kit.clip_imported, "every entry is classified exactly once");
+        assert!(kit.warnings.iter().any(|w| w.contains("alternate playlist")), "{:?}", kit.warnings);
+    }
+
+    #[test]
+    fn an_alternate_name_another_track_consumes_places_once_and_a_muted_alternate_stays_a_bucket() {
+        // "Snare" is Snare's active playlist and appears in Kick's alternate list: it must place
+        // exactly once. A muted alternate placement stays in its reported bucket and creates no
+        // playlist.
+        let mut track_playlists = BTreeMap::new();
+        track_playlists.insert(
+            "Kick".to_string(),
+            TrackPlaylists::Audio {
+                active: "Kick".to_string(),
+                channel_playlists: vec![0],
+                alternates: vec![
+                    ptx_format::decode::tracks::AudioPlaylistAlt { name: "Snare".to_string(), channel_playlists: vec![] },
+                    ptx_format::decode::tracks::AudioPlaylistAlt { name: "Kick.02".to_string(), channel_playlists: vec![] },
+                ],
+            },
+        );
+        track_playlists
+            .insert("Snare".to_string(), TrackPlaylists::Audio { active: "Snare".to_string(), channel_playlists: vec![0], alternates: Vec::new() });
+        let mut muted = entry(Some(48_000), None);
+        muted.muted = true;
+        let doc = doc_with(
+            vec![audio_track("Kick", 0, false), audio_track("Snare", 0, false)],
+            track_playlists,
+            vec![
+                ("Kick".to_string(), vec![entry(Some(96_000), None)]),
+                ("Snare".to_string(), vec![entry(Some(48_000), None)]),
+                ("Kick.02".to_string(), vec![muted]),
+            ],
+        );
+        let kit = map_document(&doc, &[kick_source()], 48_000);
+
+        let kick = kit.import_tracks.iter().find(|t| t.name == "Kick").expect("Kick track");
+        assert!(kick.playlists.is_empty(), "a consumed or muted alternate creates no playlist");
+        assert_eq!(kick.clips.len(), 1);
+        let snare = kit.import_tracks.iter().find(|t| t.name == "Snare").expect("Snare track");
+        assert_eq!(snare.clips.len(), 1);
+        assert_eq!(kit.counts.muted, 1, "the muted alternate placement stays in its bucket");
+        assert_eq!(kit.clip_total, 3);
+        assert_eq!(kit.clip_imported + kit.counts.muted, kit.clip_total, "the classification invariant holds");
+    }
+
+    #[test]
+    fn strips_carry_mixer_state_routing_and_sends() {
+        // Kick (audio, mono) routes to "Verb Bus" and holds one muted send into it; the aux row
+        // "Verb" names "Verb Bus" as its input; the master row's output is the main output and the
+        // row is stored inactive.
+        let mut kick = audio_track("Kick", 0, false);
+        kick.output = Some("Verb Bus".to_string());
+        let mut verb = audio_track("Verb", 2, true);
+        verb.input = Some("Verb Bus".to_string());
+        let mut master = audio_track("Main", 5, false);
+        master.output = Some("Out 1-2".to_string());
+        master.active = Some(false);
+        let mut doc = doc_with(vec![kick, verb, master], BTreeMap::new(), Vec::new());
+        let mut kick_strip = strip(0, Some("Verb Bus"));
+        kick_strip.volume_db = Some(-6.0);
+        kick_strip.volume = vec![(0, -60)];
+        kick_strip.pan = vec![(0, -50)];
+        kick_strip.mute = vec![(0, 0)];
+        let mut send = strip(0, Some("Verb Bus"));
+        send.volume_db = Some(-12.0);
+        send.mute = vec![(0, 1)];
+        send.post_fader = Some(true);
+        kick_strip.sends = Some(vec![send]);
+        doc.strips = vec![kick_strip, strip(2, Some("Out 1-2"))];
+        let kit = map_document(&doc, &[kick_source()], 48_000);
+
+        let kick = kit.import_tracks.iter().find(|t| t.name == "Kick").expect("Kick track");
+        let mixer = kick.mixer.as_ref().expect("the strip's static state reaches the plan");
+        assert_eq!(mixer.volume_db, Some(-6.0));
+        assert_eq!(mixer.pan, vec![-0.5], "a mono row keeps its single panner");
+        assert_eq!(mixer.mute, Some(false));
+        assert!(kick.automation.is_empty(), "a single lane point is the static state, not automation");
+        assert_eq!(kick.output, Some(ImportRoute::Bus { name: "Verb Bus".to_string() }));
+        assert_eq!(kick.sends.len(), 1);
+        assert_eq!(kick.sends[0].target, ImportRoute::Bus { name: "Verb Bus".to_string() });
+        assert_eq!(kick.sends[0].level_db, -12.0);
+        assert!(kick.sends[0].mute);
+        assert!(!kick.sends[0].pre_fader, "a post-fader send stays post-fader");
+        let verb = kit.import_tracks.iter().find(|t| t.name == "Verb").expect("Verb track");
+        assert_eq!(verb.kind, "aux");
+        assert!(verb.mixer.is_none(), "a row without a strip carries no static state");
+        let main = kit.import_tracks.iter().find(|t| t.name == "Main").expect("Main track");
+        assert_eq!(main.kind, "master");
+        assert!(main.inactive, "the stored inactive bit rides along");
+        assert_eq!(main.output, Some(ImportRoute::Main));
+        assert_eq!(kit.buses.len(), 1, "the bus the routes name is created once");
+        assert_eq!((kit.buses[0].name.as_str(), kit.buses[0].channels), ("Verb Bus", 2), "the bus takes the aux row's layout");
+    }
+
+    #[test]
+    fn stereo_panners_pair_and_a_ticks_lane_converts_to_samples() {
+        // A stereo row's strip carries both panner lanes (the wide-stereo default pair); a
+        // two-point volume lane in ticks rides as automation, converted through the session's
+        // tempo map: 9,600,000 ticks are ten quarter notes, five seconds at 120 BPM.
+        let mut doc = doc_with(vec![audio_track("Bus", 0, true)], BTreeMap::new(), Vec::new());
+        doc.tempo_used = vec![tempo(0, 120.0)];
+        let mut s = strip(0, None);
+        s.pan = vec![(0, -100)];
+        s.pan2 = vec![(0, 100)];
+        s.volume = vec![(0, 0), (9_600_000, -600)];
+        s.lane_time_base = Some("ticks".to_string());
+        doc.strips = vec![s];
+        let kit = map_document(&doc, &[kick_source()], 48_000);
+
+        let bus = kit.import_tracks.iter().find(|t| t.name == "Bus").expect("Bus track");
+        let mixer = bus.mixer.as_ref().expect("the strip's static state");
+        assert_eq!(mixer.pan, vec![-1.0, 1.0]);
+        assert_eq!(mixer.volume_db, Some(0.0), "with no stored fader the first lane point is the static state");
+        let vol = bus.automation.iter().find(|l| l.param == "volume").expect("volume lane");
+        assert_eq!(vol.points.len(), 2);
+        assert_eq!(vol.points[1].value, -60.0);
+        assert_eq!(vol.points[1].at, 240_000, "five seconds at 48 kHz");
+    }
+
+    #[test]
+    fn route_names_resolve_by_the_upstream_heuristics() {
+        let mut main_outs = HashSet::new();
+        main_outs.insert("Mix Bus".to_string());
+        let mut aux_inputs = HashMap::new();
+        aux_inputs.insert("Lead".to_string(), 2u16);
+        let mut bus_formats = BTreeMap::new();
+        let mut route = |raw: Option<&str>| resolve_route(raw, &main_outs, &aux_inputs, &mut bus_formats, 2);
+        assert_eq!(route(None), None, "a row with no output name stores no route");
+        assert_eq!(route(Some("  ")), None, "a blank name stores no route");
+        assert_eq!(route(Some("none")), Some(ImportRoute::None));
+        assert_eq!(route(Some("Mix Bus")), Some(ImportRoute::Main), "the master rows' outputs are the main output");
+        assert_eq!(route(Some("Out 1-2")), Some(ImportRoute::Main));
+        assert_eq!(route(Some("Built-in Output 1-2")), Some(ImportRoute::Main));
+        assert_eq!(route(Some("Mic Input")), Some(ImportRoute::Hardware("Mic Input".to_string())));
+        assert_eq!(route(Some("Lead")), Some(ImportRoute::Bus { name: "Lead".to_string() }), "an aux input name is a bus");
+        assert_eq!(route(Some("FX Return")), Some(ImportRoute::Bus { name: "FX Return".to_string() }));
+        assert_eq!(route(Some("Lead")), Some(ImportRoute::Bus { name: "Lead".to_string() }), "the same name keeps one bus");
+        assert_eq!(bus_formats.len(), 2, "each bus is created once");
+        assert_eq!(bus_formats["Lead"], 2, "the bus takes the aux row's layout");
     }
 
     fn ptx_insert(slot: serde_json::Value, state_name: &str, plugin: Option<&str>) -> PtxInsert {
@@ -818,5 +1534,151 @@ mod tests {
         // A stem list wins over the name: index 0 is "kick.wav".
         let reg = region("other", None, Some(0));
         assert_eq!(region_source(&reg, &["kick.wav".to_string()], &by_stem), Some(3));
+    }
+
+    use ptx_format::decode::midi::{MidiChunk, MidiController, MpeCurve, ProgramBank};
+
+    fn midi_chunk() -> MidiChunk {
+        MidiChunk {
+            notes: vec![[0, 62, 384_000, 100], [4_800_000, 64, 960_000, 0]],
+            controllers: vec![
+                MidiController { kind: serde_json::json!("pitch_bend"), number: 0, points: vec![[0, 0], [960_000, 8192]], program_banks: None },
+                MidiController {
+                    kind: serde_json::json!("program"),
+                    number: 0,
+                    points: Vec::new(),
+                    program_banks: Some(vec![ProgramBank { ticks: 0, program: 5, bank_msb: 1, bank_lsb: 2 }]),
+                },
+                // A lane the reader could not name stays numeric: it must not reach the plan.
+                MidiController { kind: serde_json::Value::from(9), number: 0, points: vec![[0, 1]], program_banks: None },
+            ],
+            mpe_curves: vec![MpeCurve {
+                kind: serde_json::json!("pitch_bend"),
+                number: 0,
+                mpe_channel: 2,
+                key: 64,
+                velocity: 100,
+                note_start: 4_800_000,
+                points: vec![[0, 100]],
+            }],
+            sysex: vec![(0, "f07f".to_string())],
+        }
+    }
+
+    fn midi_placement(samples: Option<i64>, ticks: Option<u64>, muted: bool, loop_info: Option<ClipLoop>) -> MidiPlacement {
+        MidiPlacement { region: 0, ticks, samples, muted, loop_info }
+    }
+
+    fn loop_info(count: u32, iter_ticks: Option<u64>) -> ClipLoop {
+        ClipLoop {
+            mode: 0,
+            bars: 0,
+            beats: 0,
+            ticks: 0,
+            count,
+            unit: "ticks".to_string(),
+            trim_ticks: None,
+            iter_ticks,
+            trim_samples: None,
+            iter_samples: None,
+            raw: String::new(),
+        }
+    }
+
+    /// A document whose MIDI track "Keys" holds one MIDI region ("In_Piano", 3,840,000 source ticks
+    /// = 2 seconds at 120 BPM) over one chunk, placed at the given placements.
+    fn midi_doc(placements: Vec<Vec<MidiPlacement>>) -> PtxDocument {
+        let mut doc = doc_with(vec![audio_track("Keys", 1, false)], BTreeMap::new(), Vec::new());
+        doc.regions.push(Region {
+            name: "In_Piano".to_string(),
+            flag: 0,
+            extra: 0,
+            w: [0; 4],
+            sync_offset: None,
+            start: 0,
+            length: 3_840_000,
+            time_stamp: 0,
+            clip_gain_index: None,
+            clip_gain: None,
+            list: Some(0),
+            file_index: None,
+        });
+        doc.midi_lists = vec![midi_chunk()];
+        doc.track_playlists =
+            BTreeMap::from([("Keys".to_string(), TrackPlaylists::Midi { active: "Keys".to_string(), active_index: 0, alternates: Vec::new() })]);
+        doc.placements = placements;
+        doc.tempo_used = vec![tempo(0, 120.0)];
+        doc
+    }
+
+    #[test]
+    fn a_midi_placement_becomes_a_clip_carrying_its_chunks_sequence() {
+        let doc = midi_doc(vec![vec![midi_placement(Some(SAMPLE_BIAS + 96_000), None, false, None)]]);
+        let kit = map_document(&doc, &[kick_source()], 48_000);
+
+        let keys = kit.import_tracks.iter().find(|t| t.name == "Keys").expect("Keys track");
+        assert_eq!(kit.midi_clips, 1);
+        assert_eq!(keys.clips.len(), 1);
+        let clip = &keys.clips[0];
+        assert_eq!(clip.name, "In_Piano");
+        assert!(clip.source.is_empty(), "a MIDI clip reads no media");
+        let Rational(start, hz) = clip.start;
+        assert_eq!(start / hz, 2, "the biased sample position loses its bias");
+        let Rational(end, _) = clip.end;
+        assert_eq!(end - start, 96_000, "the region's 2 seconds give the clip its length");
+        let midi = clip.midi.as_ref().expect("the clip carries the sequence");
+        assert_eq!(midi.notes.len(), 2);
+        assert_eq!((midi.notes[0].start, midi.notes[0].pitch, midi.notes[0].length, midi.notes[0].velocity), (0, 62, 384, 100));
+        assert_eq!(midi.notes[1].velocity, 1, "a zero velocity clamps to the model's 1");
+        assert_eq!(midi.notes[1].channel, 1, "the MPE zone assigns its channel to the note it starts");
+        // 2 pitch-bend points + the bank/program triple + the MPE point; the unnamed lane stays out.
+        assert_eq!(midi.ctrls.len(), 6);
+        assert_eq!(midi.sysex.len(), 1);
+        assert_eq!(midi.sysex[0].data, "f07f");
+        assert!(kit.warnings.iter().any(|w| w.contains("1 MIDI clip(s) were imported with 2 note(s), 6 controller event(s) and 1 SysEx packet(s)")));
+        assert!(kit.warnings.iter().any(|w| w.contains("kind the session model does not know")), "the unnamed lane is reported");
+    }
+
+    #[test]
+    fn a_midi_loop_unrolls_sharing_one_group_and_a_tick_only_placement_converts() {
+        // The first placement loops twice over one iteration (960,000 source ticks = half a second);
+        // the second carries only a tick position, which the session's tempo map converts.
+        let doc = midi_doc(vec![vec![
+            midi_placement(Some(SAMPLE_BIAS + 96_000), None, true, Some(loop_info(2, Some(960_000)))),
+            midi_placement(None, Some(9_600_000), false, None),
+        ]]);
+        let kit = map_document(&doc, &[kick_source()], 48_000);
+
+        let keys = kit.import_tracks.iter().find(|t| t.name == "Keys").expect("Keys track");
+        assert_eq!(kit.midi_clips, 3);
+        assert_eq!(keys.clips.len(), 3);
+        let Rational(s0, hz) = keys.clips[0].start;
+        let Rational(s1, _) = keys.clips[1].start;
+        let Rational(s2, _) = keys.clips[2].start;
+        let Rational(e0, _) = keys.clips[0].end;
+        assert_eq!((s0 / hz, (s1 - s0) / hz), (2, 0), "the copies step by the iteration length");
+        assert_eq!(e0 - s0, 24_000, "half a second at 48 kHz");
+        assert!(keys.clips[0].muted && keys.clips[1].muted, "the muted placement arrives muted, on every copy");
+        let Some(group) = keys.clips[0].loop_id else { panic!("the loop copies share a group id") };
+        assert_eq!(keys.clips[1].loop_id, Some(group));
+        assert_eq!(s2 / hz, 5, "the tick-only placement converts through the tempo map (5 seconds)");
+        assert_eq!(keys.clips[2].loop_id, None);
+        assert!(kit.warnings.iter().any(|w| w.contains("1 looped region(s) unrolled")), "the unrolling is reported");
+        assert!(kit.warnings.iter().any(|w| w.contains("1 placement(s) arrived muted")));
+    }
+
+    #[test]
+    fn an_orphan_midi_placement_and_an_endless_loop_are_reported() {
+        let doc = midi_doc(vec![vec![
+            MidiPlacement { region: 9, ticks: None, samples: Some(0), muted: false, loop_info: None },
+            midi_placement(Some(0), None, false, Some(loop_info(u32::MAX, None))),
+        ]]);
+        let kit = map_document(&doc, &[kick_source()], 48_000);
+
+        let keys = kit.import_tracks.iter().find(|t| t.name == "Keys").expect("Keys track");
+        assert_eq!(kit.midi_clips, 64, "the loop unrolls at most the cap, not a stored u32::MAX");
+        assert_eq!(keys.clips.len(), 64);
+        assert!(kit.warnings.iter().any(|w| w.contains("name a region the session does not store")));
+        assert!(kit.warnings.iter().any(|w| w.contains("more than 64 copies")));
     }
 }

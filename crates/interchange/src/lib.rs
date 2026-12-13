@@ -7,7 +7,10 @@ pub mod ptx;
 mod ptx_kit;
 
 use serde::{Deserialize, Serialize};
-use soundcraft_model::{ChannelFormat, Clip, ClipId, MarkerId, MarkerKind, MemoryLocation, Session, Source, SourceId, Track, TrackId, TrackKind};
+use soundcraft_model::{
+    AutoParam, BusId, ChannelFormat, Clip, ClipId, MarkerId, MarkerKind, MemoryLocation, Route, SendSlot, Session, Source, SourceId, Track, TrackId,
+    TrackKind,
+};
 use soundcraft_time::{FrameRate, MAX_POSITION, SampleRate, TempoMap};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -64,6 +67,72 @@ pub struct Plan {
     /// Key signatures at tick positions; the builder converts ticks with the tempo map above.
     #[serde(default)]
     pub key_signatures: Vec<ImportKey>,
+    /// Internal mix buses that track outputs and sends reference; the builder creates each one
+    /// under its name, so a reader resolves route names to bus names before the plan is built.
+    #[serde(default)]
+    pub buses: Vec<ImportBus>,
+}
+/// One internal mix bus of a source session, created in the destination session under its name.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportBus {
+    pub name: String,
+    /// Channel count (1 or 2); anything else fails the plan build.
+    pub channels: u16,
+}
+/// Where a track output or a send goes, resolved from the source session's route name.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub enum ImportRoute {
+    /// The source session stored "none"/"no output"/"no input", or the name was empty.
+    None,
+    /// The main output path (the master track's output, or a main-output name shape).
+    Main,
+    /// An internal mix bus, created from the plan's `buses` list under this name.
+    Bus { name: String },
+    /// A hardware path by name.
+    Hardware(String),
+}
+/// The static mixer state a source track's strip held: fader, per-channel panners, mute.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportMixer {
+    /// Fader level in dB; the reader maps the source's "-inf" sentinel to -144.
+    #[serde(default)]
+    pub volume_db: Option<f64>,
+    /// One panner value per source channel, -1..1; the reader divides the source integers by 100.
+    #[serde(default)]
+    pub pan: Vec<f64>,
+    #[serde(default)]
+    pub mute: Option<bool>,
+}
+/// One send slot: a target resolved from the source session's route name, a level in dB and the
+/// mute bit. The pan follows the main pan: the source stores per-channel panner values that do
+/// not fit a single send pan.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportSend {
+    /// Slot index (0 = A); a slot beyond the session's send capacity is reported, not placed.
+    pub slot: u16,
+    pub target: ImportRoute,
+    pub level_db: f64,
+    pub mute: bool,
+    pub pre_fader: bool,
+}
+/// One automation lane of more than one point; a single-point lane is the static state above.
+/// `param` is a session-model parameter id ("volume", "pan", "pan2", "mute"); the points carry
+/// sample positions.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportLane {
+    pub param: String,
+    pub points: Vec<ImportPoint>,
+}
+/// One automation breakpoint at a sample position.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportPoint {
+    pub at: u64,
+    pub value: f64,
 }
 /// One tempo change of a source session: a bpm at a tick position.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -121,7 +190,7 @@ pub struct Media {
     pub frames: u64,
     pub sample_rate: u32,
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImportTrack {
     pub name: String,
@@ -130,6 +199,36 @@ pub struct ImportTrack {
     /// The insert-slot plugins the source session stored on this track, in slot order.
     #[serde(default)]
     pub inserts: Vec<ImportInsert>,
+    /// The source track kind ("audio", "aux", "master", "midi", "instrument", "vca", "folder",
+    /// "video"); anything else, the empty string included, lands as an audio track.
+    #[serde(default)]
+    pub kind: String,
+    /// The source track was stored inactive.
+    #[serde(default)]
+    pub inactive: bool,
+    /// The resolved output route; `None` when the source track stored no output at all.
+    #[serde(default)]
+    pub output: Option<ImportRoute>,
+    /// The static mixer state of the track's strip.
+    #[serde(default)]
+    pub mixer: Option<ImportMixer>,
+    /// The send slots, in the order the source session stored them.
+    #[serde(default)]
+    pub sends: Vec<ImportSend>,
+    /// Automation lanes holding more than one point.
+    #[serde(default)]
+    pub automation: Vec<ImportLane>,
+    /// The source track's alternate playlists, in the order the session stored them; each arrives
+    /// as an additional playlist of the imported track, the first playlist staying the active one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub playlists: Vec<ImportPlaylist>,
+}
+/// An alternate playlist of a source track: an alternative take of the track's clips.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportPlaylist {
+    pub name: String,
+    pub clips: Vec<ImportClip>,
 }
 /// One insert-slot plugin of a source session. It rides into the session as a bypassed
 /// representation: `plugin` keeps the name the source session recorded (the session UI shows it
@@ -167,10 +266,63 @@ pub struct ImportInsert {
 #[serde(deny_unknown_fields)]
 pub struct ImportClip {
     pub name: String,
+    /// The media key the clip reads; empty and ignored when `midi` is set.
     pub source: String,
     pub start: Rational,
     pub end: Rational,
     pub offset: Rational,
+    /// The MIDI sequence the clip carries; set instead of audio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi: Option<ImportMidi>,
+    /// The source session stored the clip muted.
+    #[serde(default)]
+    pub muted: bool,
+    /// The loop-group id shared by the copies a looped region unrolls into; `None` for a plain clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_id: Option<u64>,
+}
+/// A MIDI sequence a clip carries: notes in session-model ticks relative to the clip start,
+/// controller events and SysEx packets. Times are model ticks (960 per quarter note), already
+/// converted from the source session's sub-tick units.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportMidi {
+    pub notes: Vec<ImportMidiNote>,
+    #[serde(default)]
+    pub ctrls: Vec<ImportMidiCtrl>,
+    #[serde(default)]
+    pub sysex: Vec<ImportMidiSysex>,
+}
+/// One MIDI note. The builder clamps pitch to 0..=127, velocity to 1..=127, channel to 0..=15 and
+/// length to at least one tick.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportMidiNote {
+    pub start: u64,
+    pub pitch: u8,
+    pub length: u64,
+    pub velocity: u8,
+    #[serde(default)]
+    pub channel: u8,
+}
+/// One controller / channel event. `kind` is "pitch_bend", "controller", "program",
+/// "channel_pressure" or "poly_pressure"; any other value is warned about, not imported.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportMidiCtrl {
+    pub tick: u64,
+    pub kind: String,
+    pub number: u8,
+    pub value: i32,
+    #[serde(default)]
+    pub channel: u8,
+}
+/// One SysEx packet: lowercase hex of its payload. Invalid hex is warned about, not imported.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportMidiSysex {
+    pub tick: u64,
+    pub data: String,
 }
 #[derive(Debug, Serialize)]
 pub struct HandleReport {
@@ -201,6 +353,82 @@ fn name(s: &str) -> Result<()> {
     }
     Ok(())
 }
+/// Resolves one plan route: bus names must appear in the plan's bus list (created above), so a
+/// missing name is a malformed plan and lands as a warning, never as a guess.
+fn route_of(route: &ImportRoute, bus_ids: &HashMap<String, BusId>, warnings: &mut Vec<String>, track: &str) -> Route {
+    match route {
+        ImportRoute::None => Route::None,
+        ImportRoute::Main => Route::Main,
+        ImportRoute::Hardware(h) => Route::Hardware(h.clone()),
+        ImportRoute::Bus { name } => match bus_ids.get(name) {
+            Some(&id) => Route::Bus(id),
+            None => {
+                warnings.push(format!("the bus \"{name}\" that {track} routes to is missing from the plan's bus list; the route was not applied"));
+                Route::None
+            }
+        },
+    }
+}
+/// Applies one plan track's static mixer state, output route, send slots and automation lanes.
+/// A value outside the session model's range clamps to its floor, a route to a bus the plan never
+/// lists and a lane naming an unknown parameter are reported, never guessed.
+fn apply_mixer(track: &mut Track, t: &ImportTrack, bus_ids: &HashMap<String, BusId>, warnings: &mut Vec<String>) {
+    if let Some(m) = &t.mixer {
+        if let Some(v) = m.volume_db.filter(|v| v.is_finite()) {
+            track.mixer.volume_db = (v as f32).max(-144.0);
+        }
+        for (i, p) in m.pan.iter().enumerate().take(track.mixer.pan.len()) {
+            if p.is_finite() {
+                track.mixer.pan[i] = (*p as f32).clamp(-1.0, 1.0);
+            }
+        }
+        if let Some(mu) = m.mute {
+            track.mixer.mute = mu;
+        }
+    }
+    if let Some(route) = &t.output {
+        track.mixer.output = route_of(route, bus_ids, warnings, &t.name);
+    }
+    for snd in &t.sends {
+        let slot = usize::from(snd.slot);
+        if slot >= soundcraft_model::SEND_SLOTS {
+            warnings.push(format!(
+                "send slot {} on {} sits beyond the session's {} send slots; the send is reported, not placed",
+                snd.slot,
+                t.name,
+                soundcraft_model::SEND_SLOTS
+            ));
+            continue;
+        }
+        let target = route_of(&snd.target, bus_ids, warnings, &t.name);
+        if target == Route::None {
+            continue;
+        }
+        track.mixer.sends[slot] = Some(SendSlot {
+            target,
+            level_db: if snd.level_db.is_finite() { (snd.level_db as f32).max(-144.0) } else { -144.0 },
+            pan: 0.0,
+            mute: snd.mute,
+            pre_fader: snd.pre_fader,
+            follow_main_pan: true,
+            surround: None,
+        });
+    }
+    for lane in &t.automation {
+        let Some(param) = AutoParam::parse(&lane.param) else {
+            warnings.push(format!(
+                "the automation lane \"{}\" on {} names a parameter the session model does not know; it was skipped",
+                lane.param, t.name
+            ));
+            continue;
+        };
+        let lm = track.lane_mut(&param);
+        for p in &lane.points {
+            // Sample values are capped at MAX_POSITION, so the cast back cannot overflow.
+            lm.set_point(p.at.min(MAX_POSITION as u64) as i64, p.value as f32);
+        }
+    }
+}
 fn frame_rate(tc: &TimecodeRate) -> Result<FrameRate> {
     let Rational(n, d) = tc.rate;
     if n <= 0 || d <= 0 {
@@ -216,15 +444,84 @@ fn frame_rate(tc: &TimecodeRate) -> Result<FrameRate> {
 }
 /// Build transactionally. On any error no partial session is returned. The caller must verify
 /// media bytes against the metadata before using the plan; see the CLI for a bounded probe.
+/// The session-model sequence a plan's MIDI clip carries. Every field the model bounds is bounded
+/// here; a controller of unknown kind or a SysEx packet with invalid hex is warned about, not
+/// imported.
+fn midi_sequence(m: &ImportMidi, warnings: &mut Vec<String>) -> soundcraft_model::soundcraft_midi::Sequence {
+    use soundcraft_model::soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence, SysExEvent};
+    let mut seq = Sequence::default();
+    for n in &m.notes {
+        seq.notes.push(Note {
+            pitch: n.pitch.min(127),
+            velocity: n.velocity.clamp(1, 127),
+            release_velocity: 64,
+            channel: n.channel.min(15),
+            start: i64::try_from(n.start).unwrap_or(i64::MAX),
+            length: i64::try_from(n.length).unwrap_or(1).max(1),
+        });
+    }
+    for ev in &m.ctrls {
+        let kind = match ev.kind.as_str() {
+            "pitch_bend" => CtrlKind::PitchBend,
+            "controller" => CtrlKind::Cc(ev.number.min(127)),
+            "program" => CtrlKind::Program,
+            "channel_pressure" => CtrlKind::ChannelPressure,
+            "poly_pressure" => CtrlKind::PolyPressure(ev.number.min(127)),
+            other => {
+                warnings.push(format!("a MIDI controller of unknown kind \"{other}\" was not imported"));
+                continue;
+            }
+        };
+        seq.ctrls.push(CtrlEvent { tick: i64::try_from(ev.tick).unwrap_or(i64::MAX), channel: ev.channel.min(15), kind, value: ev.value });
+    }
+    for sx in &m.sysex {
+        let mut data = Vec::with_capacity(sx.data.len() / 2);
+        let bytes = sx.data.as_bytes();
+        let mut ok = bytes.len() % 2 == 0;
+        for pair in bytes.chunks(2) {
+            match (char::from(pair[0]).to_digit(16), char::from(pair[1]).to_digit(16)) {
+                (Some(h), Some(l)) => data.push(u8::try_from(h * 16 + l).unwrap_or(0)),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            seq.sysex.push(SysExEvent { tick: i64::try_from(sx.tick).unwrap_or(i64::MAX), status: 0xF0, data });
+        } else {
+            warnings.push(format!("a MIDI SysEx packet at tick {} carries invalid hex and was not imported", sx.tick));
+        }
+    }
+    seq.sort();
+    seq
+}
+
 pub fn build_session(plan: Plan) -> Result<Imported> {
     if plan.schema_version != 1 {
         return Err(invalid("unsupported interchange schema"));
     }
-    if plan.sources.len() > 100_000 || plan.tracks.len() > 100_000 || plan.tracks.iter().map(|t| t.clips.len()).sum::<usize>() > 100_000 {
+    if plan.sources.len() > 100_000
+        || plan.tracks.len() > 100_000
+        || plan.tracks.iter().map(|t| t.clips.len() + t.playlists.iter().map(|p| p.clips.len()).sum::<usize>()).sum::<usize>() > 100_000
+        || plan.tracks.iter().map(|t| t.sends.len()).sum::<usize>() > 100_000
+        || plan.buses.len() > 10_000
+    {
         return Err(invalid("too many sources/tracks/clips"));
     }
     if plan.tempo_changes.len() + plan.meter_changes.len() + plan.markers.len() + plan.key_signatures.len() > 100_000 {
         return Err(invalid("too many timeline records"));
+    }
+    if plan
+        .tracks
+        .iter()
+        .flat_map(|t| t.clips.iter().chain(t.playlists.iter().flat_map(|p| &p.clips)))
+        .filter_map(|c| c.midi.as_ref())
+        .map(|m| m.notes.len())
+        .sum::<usize>()
+        > 1_000_000
+    {
+        return Err(invalid("too many MIDI notes"));
     }
     name(&plan.name)?;
     let sr = SampleRate::new(plan.sample_rate).map_err(|e| ImportError(e.to_string()))?;
@@ -312,11 +609,29 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
     }
     let mut report = Report { warnings: plan.warnings.clone(), handles: Vec::new() };
     report.warnings.extend(timeline_warns);
+    // Every bus a route references is created here, under the name the reader resolved it to.
+    let mut bus_ids: HashMap<String, BusId> = HashMap::new();
+    for b in &plan.buses {
+        let id = s.add_bus(&b.name, layout(b.channels)?);
+        bus_ids.insert(b.name.clone(), id);
+    }
     for t in &plan.tracks {
         name(&t.name)?;
         let track_id = TrackId(s.alloc());
+        let kind = match t.kind.as_str() {
+            "aux" => TrackKind::Aux,
+            "master" => TrackKind::Master,
+            "midi" => TrackKind::Midi,
+            "instrument" => TrackKind::Instrument,
+            "vca" => TrackKind::Vca,
+            "folder" => TrackKind::Folder,
+            "video" => TrackKind::Video,
+            _ => TrackKind::Audio,
+        };
         // Construct directly: add_track intentionally renames duplicates, interchange must not.
-        let mut track = Track::new(track_id, &t.name, TrackKind::Audio, layout(t.channels)?, s.next_track_color());
+        let mut track = Track::new(track_id, &t.name, kind, layout(t.channels)?, s.next_track_color());
+        track.inactive = t.inactive;
+        apply_mixer(&mut track, t, &bus_ids, &mut report.warnings);
         for ins in &t.inserts {
             let slot = usize::from(ins.slot);
             if slot >= soundcraft_model::INSERT_SLOTS {
@@ -344,28 +659,58 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
             model.active = false;
             track.mixer.inserts[slot] = Some(model);
         }
-        let mut previous_end = 0;
-        for c in &t.clips {
+        let mut build_clip = |c: &ImportClip| -> Result<Clip> {
             name(&c.name)?;
-            let (source, frames, channels) = ids.get(c.source.as_str()).ok_or_else(|| invalid("unknown source key"))?;
-            if *channels != t.channels {
-                return Err(invalid("clip/track layout mismatch"));
-            }
             let start = c.start.samples(sr.hz())?;
             let end = c.end.samples(sr.hz())?;
-            let offset = c.offset.samples(sr.hz())?;
-            if end <= start || (!plan.allow_overlapping_clips && start < previous_end) {
-                return Err(invalid("zero/negative duration or overlapping/out-of-order clips"));
+            if end <= start {
+                return Err(invalid("zero/negative duration"));
             }
             let length = end - start;
-            let source_end = offset.checked_add(length).ok_or_else(|| invalid("source window overflow"))?;
-            if source_end > *frames as i64 {
-                return Err(invalid("clip extends beyond source; refusing truncated handles"));
+            let mut clip = if let Some(m) = &c.midi {
+                Clip::midi(ClipId(s.alloc()), &c.name, start, length, midi_sequence(m, &mut report.warnings))
+            } else {
+                let (source, frames, channels) = ids.get(c.source.as_str()).ok_or_else(|| invalid("unknown source key"))?;
+                if *channels != t.channels {
+                    return Err(invalid("clip/track layout mismatch"));
+                }
+                let offset = c.offset.samples(sr.hz())?;
+                let source_end = offset.checked_add(length).ok_or_else(|| invalid("source window overflow"))?;
+                if source_end > *frames as i64 {
+                    return Err(invalid("clip extends beyond source; refusing truncated handles"));
+                }
+                let clip = Clip::audio(ClipId(s.alloc()), &c.name, *source, offset, start, length);
+                report.handles.push(HandleReport { clip: c.name.clone(), before: offset, after: *frames as i64 - source_end });
+                clip
+            };
+            clip.muted = c.muted;
+            clip.loop_id = c.loop_id;
+            Ok(clip)
+        };
+        let mut previous_end = 0;
+        for c in &t.clips {
+            let end = c.end.samples(sr.hz())?;
+            if !plan.allow_overlapping_clips && c.start.samples(sr.hz())? < previous_end {
+                return Err(invalid("overlapping/out-of-order clips"));
             }
-            let clip = Clip::audio(ClipId(s.alloc()), &c.name, *source, offset, start, length);
-            track.playlist_mut().ok_or_else(|| invalid("missing playlist"))?.clips.push(clip);
-            report.handles.push(HandleReport { clip: c.name.clone(), before: offset, after: *frames as i64 - source_end });
+            track.playlist_mut().ok_or_else(|| invalid("missing playlist"))?.clips.push(build_clip(c)?);
             previous_end = end;
+        }
+        // The source track's alternate playlists arrive as playlists of the track itself; the
+        // first playlist stays the active one.
+        for pl in &t.playlists {
+            let mut playlist =
+                soundcraft_model::Playlist { name: if pl.name.is_empty() { t.name.clone() } else { pl.name.clone() }, clips: Vec::new() };
+            let mut previous_end = 0;
+            for c in &pl.clips {
+                let end = c.end.samples(sr.hz())?;
+                if !plan.allow_overlapping_clips && c.start.samples(sr.hz())? < previous_end {
+                    return Err(invalid("overlapping/out-of-order clips"));
+                }
+                playlist.clips.push(build_clip(c)?);
+                previous_end = end;
+            }
+            track.playlists.push(playlist);
         }
         s.tracks.push(track);
     }
@@ -390,6 +735,7 @@ mod tests {
             meter_changes: Vec::new(),
             markers: Vec::new(),
             key_signatures: Vec::new(),
+            buses: Vec::new(),
             sources: vec![Media { key: "s".into(), name: "src".into(), path: "a.wav".into(), channels: 1, frames: 480000, sample_rate: 48000 }],
             tracks: vec![ImportTrack {
                 name: "DX".into(),
@@ -400,8 +746,12 @@ mod tests {
                     start: Rational(1, 1),
                     end: Rational(3, 1),
                     offset: Rational(2, 1),
+                    midi: None,
+                    muted: false,
+                    loop_id: None,
                 }],
                 inserts: Vec::new(),
+                ..Default::default()
             }],
         }
     }
@@ -415,6 +765,34 @@ mod tests {
         let back = Session::from_json(&result.session.to_json().unwrap()).unwrap();
         assert_eq!(back.tracks[0].clips()[0], *c);
     }
+    #[test]
+    fn alternate_playlists_become_track_playlists() {
+        let mut p = plan();
+        p.tracks[0].playlists.push(ImportPlaylist {
+            name: "DX.01".into(),
+            clips: vec![ImportClip {
+                name: "alt".into(),
+                source: "s".into(),
+                start: Rational(4, 1),
+                end: Rational(6, 1),
+                offset: Rational(1, 1),
+                midi: None,
+                muted: false,
+                loop_id: None,
+            }],
+        });
+        let result = build_session(p).unwrap();
+        let track = &result.session.tracks[0];
+        assert_eq!(track.clips().len(), 1, "the main playlist keeps its own clip");
+        assert_eq!(track.active_playlist, 0);
+        assert_eq!(track.playlists.len(), 2);
+        assert_eq!(track.playlists[1].name, "DX.01");
+        assert_eq!(track.playlists[1].clips.len(), 1);
+        assert_eq!(track.playlists[1].clips[0].start, 4 * 48000);
+        let back = Session::from_json(&result.session.to_json().unwrap()).unwrap();
+        assert_eq!(back.tracks[0].playlists[1], track.playlists[1], "the playlist survives a save roundtrip");
+    }
+
     #[test]
     fn adjacent_fractional_frame_boundaries_never_drift() {
         for n in 1..10000 {
@@ -437,6 +815,9 @@ mod tests {
                 start: Rational(n * 1001, 24000),
                 end: Rational((n + 1) * 1001, 24000),
                 offset: Rational(n * 1001, 24000),
+                midi: None,
+                muted: false,
+                loop_id: None,
             })
             .collect();
         let s = build_session(p).unwrap().session;
@@ -469,6 +850,9 @@ mod tests {
                 start: Rational(2, 1),
                 end: Rational(4, 1),
                 offset: Rational(0, 1),
+                midi: None,
+                muted: false,
+                loop_id: None,
             });
             p
         };
@@ -484,6 +868,74 @@ mod tests {
         p.allow_overlapping_clips = true;
         p.tracks[0].clips[0].end = p.tracks[0].clips[0].start;
         assert!(build_session(p).is_err());
+    }
+    #[test]
+    fn a_midi_clip_becomes_a_clamped_sequence_and_the_bad_records_warn() {
+        let mut p = plan();
+        p.tracks = vec![ImportTrack {
+            name: "Keys".into(),
+            channels: 2,
+            kind: "midi".into(),
+            clips: vec![ImportClip {
+                name: "Verse".into(),
+                source: String::new(),
+                start: Rational(0, 1),
+                end: Rational(2, 1),
+                offset: Rational(0, 1),
+                midi: Some(ImportMidi {
+                    notes: vec![ImportMidiNote { start: 0, pitch: 200, length: 0, velocity: 200, channel: 99 }],
+                    ctrls: vec![
+                        ImportMidiCtrl { tick: 960, kind: "pitch_bend".into(), number: 0, value: 8192, channel: 2 },
+                        ImportMidiCtrl { tick: 0, kind: "whistle".into(), number: 0, value: 1, channel: 0 },
+                    ],
+                    sysex: vec![ImportMidiSysex { tick: 0, data: "f07f".into() }, ImportMidiSysex { tick: 480, data: "zz".into() }],
+                }),
+                muted: true,
+                loop_id: Some(7),
+            }],
+            ..Default::default()
+        }];
+        let result = build_session(p).unwrap();
+        let clip = &result.session.tracks[0].clips()[0];
+        assert!(clip.muted, "the stored mute rides along");
+        assert_eq!(clip.loop_id, Some(7));
+        let soundcraft_model::ClipContent::Midi { sequence } = &clip.content else {
+            panic!("a MIDI clip must carry a sequence, got {:?}", clip.content);
+        };
+        let n = &sequence.notes[0];
+        assert_eq!((n.pitch, n.velocity, n.channel, n.length, n.release_velocity), (127, 127, 15, 1, 64), "the model's clamps land");
+        assert_eq!(sequence.ctrls.len(), 1, "the unknown kind warns, not lands: {:?}", result.report.warnings);
+        assert!(matches!(sequence.ctrls[0].kind, soundcraft_model::soundcraft_midi::CtrlKind::PitchBend));
+        assert_eq!((sequence.ctrls[0].tick, sequence.ctrls[0].value, sequence.ctrls[0].channel), (960, 8192, 2));
+        assert_eq!(sequence.sysex.len(), 1);
+        assert_eq!(sequence.sysex[0].data, vec![0xf0, 0x7f]);
+        assert!(result.report.warnings.iter().any(|w| w.contains("whistle")));
+        assert!(result.report.warnings.iter().any(|w| w.contains("invalid hex")));
+    }
+    #[test]
+    fn a_midi_flood_is_refused() {
+        let mut p = plan();
+        p.tracks = vec![ImportTrack {
+            name: "Flood".into(),
+            channels: 2,
+            kind: "midi".into(),
+            clips: vec![ImportClip {
+                name: "f".into(),
+                source: String::new(),
+                start: Rational(0, 1),
+                end: Rational(1, 1),
+                offset: Rational(0, 1),
+                midi: Some(ImportMidi {
+                    notes: (0..1_000_001u64).map(|i| ImportMidiNote { start: i, pitch: 60, length: 1, velocity: 100, channel: 0 }).collect(),
+                    ctrls: Vec::new(),
+                    sysex: Vec::new(),
+                }),
+                muted: false,
+                loop_id: None,
+            }],
+            ..Default::default()
+        }];
+        assert!(build_session(p).is_err(), "the note cap must refuse a flood");
     }
     #[test]
     fn stored_inserts_land_bypassed_on_their_slots_and_overflow_is_reported() {
@@ -577,9 +1029,65 @@ mod tests {
         let mut p = plan();
         p.sources[0].channels = 2;
         p.tracks[0].channels = 2;
-        p.tracks.push(ImportTrack { name: "DX".into(), channels: 1, clips: vec![], inserts: vec![] });
+        p.tracks.push(ImportTrack { name: "DX".into(), channels: 1, clips: vec![], inserts: vec![], ..Default::default() });
         let s = build_session(p).unwrap().session;
         assert_eq!(s.tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), vec!["DX", "DX"]);
         assert_eq!(s.tracks[0].channels(), 2);
+    }
+    #[test]
+    fn kinds_routes_buses_sends_and_lanes_reach_the_session() {
+        let mut p = plan();
+        p.buses = vec![ImportBus { name: "Verb Bus".into(), channels: 2 }];
+        p.tracks[0].kind = "aux".into();
+        p.tracks[0].inactive = true;
+        p.tracks[0].mixer = Some(ImportMixer { volume_db: Some(-6.0), pan: vec![-0.5, 0.25], mute: Some(true) });
+        p.tracks[0].output = Some(ImportRoute::Bus { name: "Verb Bus".into() });
+        p.tracks[0].sends = vec![
+            ImportSend { slot: 0, target: ImportRoute::Bus { name: "Verb Bus".into() }, level_db: -12.0, mute: true, pre_fader: true },
+            ImportSend { slot: 9, target: ImportRoute::Main, level_db: -3.0, mute: false, pre_fader: false },
+            ImportSend { slot: 10, target: ImportRoute::Main, level_db: 0.0, mute: false, pre_fader: false },
+        ];
+        p.tracks[0].automation = vec![
+            ImportLane { param: "volume".into(), points: vec![ImportPoint { at: 0, value: 0.0 }, ImportPoint { at: 96_000, value: -6.0 }] },
+            ImportLane { param: "nope".into(), points: vec![ImportPoint { at: 0, value: 1.0 }] },
+        ];
+        let mut master = ImportTrack { name: "Main".into(), channels: 2, ..Default::default() };
+        master.kind = "master".into();
+        master.mixer = Some(ImportMixer { volume_db: Some(-200.0), pan: vec![], mute: None });
+        master.output = Some(ImportRoute::Main);
+        p.tracks.push(master);
+        let mut ghost = ImportTrack { name: "Ghost".into(), channels: 1, ..Default::default() };
+        ghost.output = Some(ImportRoute::Bus { name: "Ghost".into() });
+        p.tracks.push(ghost);
+
+        let imported = build_session(p).unwrap();
+        let s = imported.session;
+        let aux = &s.tracks[0];
+        assert_eq!(aux.kind, TrackKind::Aux);
+        assert!(aux.inactive);
+        assert_eq!(aux.mixer.volume_db, -6.0);
+        assert_eq!(aux.mixer.pan, vec![-0.5], "a mono track keeps only the panner value that fits");
+        assert!(aux.mixer.mute);
+        let bus = &s.busses[0];
+        assert_eq!((bus.name.as_str(), bus.format), ("Verb Bus", ChannelFormat::Stereo));
+        assert_eq!(aux.mixer.output, Route::Bus(bus.id));
+        let send = aux.mixer.sends[0].as_ref().expect("the send lands on its slot");
+        assert_eq!(send.target, Route::Bus(bus.id));
+        assert_eq!(send.level_db, -12.0);
+        assert!(send.mute && send.pre_fader && send.follow_main_pan);
+        assert!(aux.mixer.sends[9].is_some(), "the last legal slot keeps its send");
+        let lane = aux.lane(&AutoParam::Volume).expect("the volume lane rides as automation");
+        assert_eq!(lane.points.len(), 2);
+        let main = &s.tracks[1];
+        assert_eq!(main.kind, TrackKind::Master);
+        assert_eq!(main.mixer.volume_db, -144.0, "the floor clamps a below-range fader");
+        assert_eq!(main.mixer.pan, vec![-1.0, 1.0], "a stereo track with no stored panners keeps the wide default");
+        assert_eq!(main.mixer.output, Route::Main);
+        let ghost = &s.tracks[2];
+        assert_eq!(ghost.mixer.output, Route::None, "a route to a bus the plan never lists lands on no output");
+        let warned = |needle: &str| imported.report.warnings.iter().any(|w| w.contains(needle));
+        assert!(warned("send slot 10"), "the send beyond the slot capacity is reported");
+        assert!(warned("Ghost"), "the route to a missing bus is reported");
+        assert!(warned("nope"), "a lane naming an unknown parameter is reported");
     }
 }

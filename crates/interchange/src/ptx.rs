@@ -834,18 +834,26 @@ pub fn read_ptx(data: &[u8], opts: &PtxOptions, resolver: &mut dyn PtxMediaResol
         match crate::ptx_kit::map_structure(data, &sources, dominant) {
             // The skeleton scan finds no tempo/marker records, so a skeleton-placed plan carries
             // no timeline data.
-            Some(kit) if kit.clip_imported > 0 => (
+            Some(kit) if kit.clip_imported > 0 || kit.midi_clips > 0 => (
                 kit.import_tracks,
                 kit.warnings,
                 kit.clip_total,
                 kit.clip_imported,
                 kit.counts,
                 kit.tracks_total,
-                (kit.tempo_changes, kit.meter_changes, kit.markers, kit.key_signatures),
+                (kit.tempo_changes, kit.meter_changes, kit.markers, kit.key_signatures, kit.buses),
             ),
-            _ => (skeleton.1, skeleton.2, skeleton.3, skeleton.4, skeleton.5, skeleton.0.len(), (Vec::new(), Vec::new(), Vec::new(), Vec::new())),
+            _ => (
+                skeleton.1,
+                skeleton.2,
+                skeleton.3,
+                skeleton.4,
+                skeleton.5,
+                skeleton.0.len(),
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            ),
         };
-    let (tempo_changes, meter_changes, markers, key_signatures) = timeline;
+    let (tempo_changes, meter_changes, markers, key_signatures, buses) = timeline;
     let (plugin_presets, plugin_names, plugin_state_chunks) = plugin_metadata(&decoded);
     let inserts_preserved = import_tracks.iter().map(|t| t.inserts.len()).sum();
 
@@ -885,6 +893,7 @@ pub fn read_ptx(data: &[u8], opts: &PtxOptions, resolver: &mut dyn PtxMediaResol
             meter_changes,
             markers,
             key_signatures,
+            buses,
         },
         version,
         media_total: names.len(),
@@ -928,8 +937,6 @@ pub struct SkipCounts {
     pub tick_converted: usize,
     /// Group references that name a clip group instead of a single region.
     pub group: usize,
-    /// Clips of a track's alternate playlists; only the active playlist is placed.
-    pub alternate_playlist: usize,
     /// Placements in playlists no track row references (orphan playlists): no track exists to
     /// host them.
     pub orphan_playlist: usize,
@@ -1035,17 +1042,20 @@ fn assemble_structure(decoded: &[u8], sources: &[Media], hz: u32) -> (Vec<TrackR
                 start: Rational(start, i64::from(hz)),
                 end: Rational(end, i64::from(hz)),
                 offset: Rational(off, i64::from(hz)),
+                midi: None,
+                muted: false,
+                loop_id: None,
             });
         }
         match channels {
             Some(ch) => {
                 clips_imported += placed.len();
-                import_tracks.push(ImportTrack { name: tr.name.clone(), channels: ch, clips: placed, inserts: Vec::new() });
+                import_tracks.push(ImportTrack { name: tr.name.clone(), channels: ch, clips: placed, inserts: Vec::new(), ..Default::default() });
             }
             None if tr.kind == 0 => {
                 // The name survives even with no importable media; the layout is an assumption.
                 empty_audio += 1;
-                import_tracks.push(ImportTrack { name: tr.name.clone(), channels: 2, clips: Vec::new(), inserts: Vec::new() });
+                import_tracks.push(ImportTrack { name: tr.name.clone(), channels: 2, clips: Vec::new(), inserts: Vec::new(), ..Default::default() });
             }
             None => excluded_aux += 1,
         }

@@ -5,7 +5,7 @@ mod embedded;
 use crate::{EngineError, Result};
 use serde_json::{Value, json};
 use soundcraft_interchange::{Imported, Plan, build_session};
-use soundcraft_model::{ClipContent, ClipId, MarkerId, Session, SourceAudio, SourceId, TrackId};
+use soundcraft_model::{Bus, BusId, ClipContent, ClipId, MarkerId, Route, Session, SourceAudio, SourceId, TrackId};
 use soundcraft_time::{MAX_POSITION, TempoMap};
 use std::{
     collections::{HashMap, HashSet},
@@ -98,14 +98,19 @@ pub(crate) fn finish(
         .and_then(|n| n.checked_add(offset))
         .ok_or_else(|| bad("time mapping overflow"))?;
     for t in &mut incoming.tracks {
-        for c in &mut t.playlist_mut().ok_or_else(|| bad("source playlist missing"))?.clips {
-            c.start = c
-                .start
-                .checked_add(shift)
-                .filter(|n| *n >= 0 && *n <= MAX_POSITION)
-                .ok_or_else(|| bad("mapped clip precedes session start or exceeds time limit; choose relative mapping or another offset"))?;
-            if c.start.checked_add(c.length).is_none_or(|n| n > MAX_POSITION) {
-                return Err(bad("mapped end exceeds time limit"));
+        if t.playlists.is_empty() {
+            return Err(bad("source playlist missing"));
+        }
+        for playlist in &mut t.playlists {
+            for c in &mut playlist.clips {
+                c.start = c
+                    .start
+                    .checked_add(shift)
+                    .filter(|n| *n >= 0 && *n <= MAX_POSITION)
+                    .ok_or_else(|| bad("mapped clip precedes session start or exceeds time limit; choose relative mapping or another offset"))?;
+                if c.start.checked_add(c.length).is_none_or(|n| n > MAX_POSITION) {
+                    return Err(bad("mapped end exceeds time limit"));
+                }
             }
         }
     }
@@ -144,13 +149,31 @@ pub(crate) fn finish(
         src.unsaved = !references;
         target.sources.push(src);
     }
+    // The incoming session's internal buses are re-created in the destination's id space, and
+    // every track output and send target that names one is remapped to the new id; a route whose
+    // bus is missing lands on no output rather than on a stale id.
+    let mut bus_ids: HashMap<BusId, BusId> = HashMap::new();
+    for bus in &incoming.busses {
+        let id = BusId(target.alloc());
+        bus_ids.insert(bus.id, id);
+        target.busses.push(Bus { id, name: bus.name.clone(), format: bus.format });
+    }
     let mut track_ids = Vec::new();
     for mut track in incoming.tracks {
         track.id = TrackId(target.alloc());
         track.name = target.unique_track_name(&track.name);
+        track.mixer.output = remap_route(track.mixer.output, &bus_ids);
+        for slot in track.mixer.sends.iter_mut().flatten() {
+            let old = std::mem::replace(&mut slot.target, Route::None);
+            slot.target = remap_route(old, &bus_ids);
+        }
         let name = track.name.clone();
-        for playlist in &mut track.playlists {
-            playlist.name = name.clone();
+        // The main playlist carries the (possibly de-collided) track name; alternate playlists
+        // keep the names the source session stored.
+        for (index, playlist) in track.playlists.iter_mut().enumerate() {
+            if index == 0 || playlist.name.is_empty() {
+                playlist.name = name.clone();
+            }
             for clip in &mut playlist.clips {
                 clip.id = ClipId(target.alloc());
                 if let ClipContent::Audio { source, .. } = &mut clip.content {
@@ -164,6 +187,15 @@ pub(crate) fn finish(
     let first_clip = target.tracks.iter().filter(|t| track_ids.contains(&t.id)).flat_map(|t| t.clips()).map(|c| c.start).min();
     let report = json!({"first_clip_sample":first_clip,"tracks":track_ids,"sources":source_ids.len(),"warnings":built.report.warnings,"handles":built.report.handles,"mapping":mapping,"shift_samples":shift,"media":media});
     Ok((target, report))
+}
+
+/// A bus route lands on its re-created bus in the destination's id space; any other route rides
+/// unchanged.
+fn remap_route(route: Route, bus_ids: &HashMap<BusId, BusId>) -> Route {
+    match route {
+        Route::Bus(id) => bus_ids.get(&id).map_or(Route::None, |&new| Route::Bus(new)),
+        other => other,
+    }
 }
 
 fn selection(params: &Value, count: usize) -> Result<HashSet<usize>> {

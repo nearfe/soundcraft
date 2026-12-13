@@ -244,6 +244,31 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         inserts = inserts
                     ));
                 }
+                if let (Some(mixer_strips), Some(sends), Some(buses)) =
+                    (report["mixer_strips"].as_u64(), report["sends"].as_u64(), report["buses"].as_u64())
+                    && (mixer_strips > 0 || sends > 0 || buses > 0)
+                {
+                    ui.label(crate::localized_format!(
+                        "{mixer_strips} mixer strip(s), {sends} send(s) and {buses} bus(es) were imported with the tracks",
+                        mixer_strips = mixer_strips,
+                        sends = sends,
+                        buses = buses
+                    ));
+                }
+                if let (Some(midi_clips), Some(midi_notes)) = (report["midi_clips"].as_u64(), report["midi_notes"].as_u64())
+                    && midi_clips > 0
+                {
+                    ui.label(crate::localized_format!(
+                        "{midi_clips} MIDI clip(s) were imported with {midi_notes} note(s)",
+                        midi_clips = midi_clips,
+                        midi_notes = midi_notes
+                    ));
+                }
+                if let Some(playlists) = report["playlists"].as_u64()
+                    && playlists > 0
+                {
+                    ui.label(crate::localized_format!("{playlists} alternate playlist(s) were imported on their tracks", playlists = playlists));
+                }
                 if ui.button(crate::localization::text("Go to first imported clip")).clicked()
                     && let Some(at) = report["first_clip_sample"].as_i64()
                 {
@@ -306,6 +331,7 @@ mod tests {
             "tracks_merged": 72, "clips_placed": 762, "media_kept": 552,
             "tempo_changes": 1, "meter_changes": 0, "markers": 3, "key_signatures": 0,
             "clips_tick_converted": 27, "tempo_applied": true, "inserts_preserved": 4,
+            "mixer_strips": 55, "sends": 45, "buses": 6,
             "warnings": []
         }));
         let ctx = egui::Context::default();

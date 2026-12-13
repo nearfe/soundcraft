@@ -15,6 +15,20 @@ fn bad(message: impl Into<String>) -> EngineError {
     EngineError::Io(message.into())
 }
 
+/// MIDI clips and notes a plan carries; the audio clip counters stay audio-only.
+fn midi_clip_count(plan: &soundcraft_interchange::Plan) -> usize {
+    plan.tracks.iter().flat_map(|t| &t.clips).filter(|c| c.midi.is_some()).count()
+}
+
+fn midi_note_count(plan: &soundcraft_interchange::Plan) -> usize {
+    plan.tracks.iter().flat_map(|t| &t.clips).filter_map(|c| c.midi.as_ref()).map(|m| m.notes.len()).sum()
+}
+
+/// The alternate playlists a plan carries, on top of every track's active one.
+fn playlist_count(plan: &soundcraft_interchange::Plan) -> usize {
+    plan.tracks.iter().map(|t| t.playlists.len()).sum()
+}
+
 /// Read-only analysis: media inventory, dominant sample rate, constant tempo and version, with
 /// every skip reported as a warning. Nothing here mutates the session.
 pub fn preview(path: &str, media_dir: Option<&str>) -> Result<Value> {
@@ -48,6 +62,8 @@ fn analyze(path: &str, media_dir: Option<&str>) -> Result<Value> {
         "tempo_changes": report.plan.tempo_changes.len(), "meter_changes": report.plan.meter_changes.len(),
         "markers": report.plan.markers.len(), "key_signatures": report.plan.key_signatures.len(),
         "plugin_presets": report.plugin_presets, "plugin_names": report.plugin_names, "plugin_state_chunks": report.plugin_state_chunks,
+        "midi_clips": midi_clip_count(&report.plan), "midi_notes": midi_note_count(&report.plan),
+        "playlists": playlist_count(&report.plan),
         "skipped": skipped,
         "sources": sources, "warnings": report.plan.warnings}))
 }
@@ -118,6 +134,16 @@ fn import(destination: &Session, params: &Value) -> Result<(Session, Value)> {
         (report.plan.tempo_changes.len(), report.plan.meter_changes.len(), report.plan.markers.len(), report.plan.key_signatures.len());
     let (tempo_changes, meter_changes, markers, key_signatures) = timeline_records;
     let tick_converted = report.clips_skipped.tick_converted;
+    // Captured before the plan is moved into the builder: the mixer records the import carried.
+    let mixer_records = (
+        report.plan.buses.len(),
+        report.plan.tracks.iter().map(|t| t.sends.len()).sum::<usize>(),
+        report.plan.tracks.iter().filter(|t| t.mixer.is_some()).count(),
+        report.plan.tracks.iter().filter(|t| !t.kind.is_empty() && t.kind != "audio").count(),
+    );
+    let (buses, sends, mixer_strips, non_audio_tracks) = mixer_records;
+    let (midi_clips, midi_notes) = (midi_clip_count(&report.plan), midi_note_count(&report.plan));
+    let playlists = playlist_count(&report.plan);
     let built = soundcraft_interchange::build_session(report.plan).map_err(|e| bad(e.to_string()))?;
     let empty = destination.tracks.is_empty() && destination.sources.is_empty();
     let tempo = report.tempo;
@@ -148,11 +174,18 @@ fn import(destination: &Session, params: &Value) -> Result<(Session, Value)> {
     out["markers"] = json!(markers);
     out["key_signatures"] = json!(key_signatures);
     out["clips_tick_converted"] = json!(tick_converted);
+    out["buses"] = json!(buses);
+    out["sends"] = json!(sends);
+    out["mixer_strips"] = json!(mixer_strips);
+    out["non_audio_tracks"] = json!(non_audio_tracks);
     out["media_total"] = json!(media_total);
     out["media_kept"] = json!(media_kept);
     out["clips"] = json!(clip_total);
     out["clips_placed"] = json!(clip_imported);
     out["inserts_preserved"] = json!(inserts_preserved);
+    out["midi_clips"] = json!(midi_clips);
+    out["midi_notes"] = json!(midi_notes);
+    out["playlists"] = json!(playlists);
     out["plugin_presets"] = json!(plugin_presets);
     out["plugin_names"] = json!(plugin_names);
     out["plugin_state_chunks"] = json!(plugin_state_chunks);
@@ -185,7 +218,6 @@ fn skipped_json(report: &soundcraft_interchange::ptx::PtxReport) -> Value {
         "clips_tick_position": sk.tick_position,
         "clips_tick_converted": sk.tick_converted,
         "clips_group": sk.group,
-        "clips_alternate_playlist": sk.alternate_playlist,
         "clips_orphan_playlist": sk.orphan_playlist,
         "clips_pair_duplicate": sk.pair_duplicate,
     })
